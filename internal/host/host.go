@@ -22,6 +22,7 @@ func New(argv []string) *driver.Paserati {
 	}
 	installBufferGlobal(p)
 	installOSConstants(p)
+	installPathExtras(p)
 	installBufferExtras(p)
 	installUtilLazyExtras(p)
 	installUtilNatives(p)
