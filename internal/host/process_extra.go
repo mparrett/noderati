@@ -872,6 +872,11 @@ func emitProcessExit(vmInst *vm.VM, code int) {
 		return
 	}
 	proc.SetOwn("_exiting", vm.True)
+	// Listeners see the final status in process.exitCode too (an uncaught
+	// exception's 1, process.exit(n)'s n).
+	if code != 0 {
+		proc.SetOwn("exitCode", vm.NumberValue(float64(code)))
+	}
 	if listenerCount(proc, "exit") > 0 {
 		emitOnObject(vmInst, proc, "exit", vm.NumberValue(float64(code)))
 	}
