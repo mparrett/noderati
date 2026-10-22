@@ -213,5 +213,6 @@ func installModules(p *driver.Paserati) {
 	// now always loads the real proper-lockfile package.
 	declareMiscModules()
 	declareTestRunner()
+	declareWASI()
 	declareCJSInterop(p)
 }
