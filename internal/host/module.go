@@ -856,6 +856,22 @@ native.register({
     });
   },
   createRequire,
+  // node -e / -p: the code runs as a script with require, module,
+  // exports, __filename and __dirname as globals.
+  prepareEval() {
+    const cwd = process.cwd();
+    const module = new Module("[eval]");
+    module.filename = pathJoin(cwd, "[eval]");
+    module.paths = Module._nodeModulePaths(cwd);
+    const require = makeRequireFunction(module);
+    const define = (name, value) => Object.defineProperty(globalThis, name,
+      { value, writable: true, configurable: true, enumerable: false });
+    define("module", module);
+    define("exports", module.exports);
+    define("require", require);
+    define("__filename", "[eval]");
+    define("__dirname", ".");
+  },
 });
 
 export const builtinModules = Module.builtinModules;

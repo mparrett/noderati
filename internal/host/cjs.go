@@ -166,6 +166,13 @@ func RunCJS(p *driver.Paserati, source, filename string) (vm.Value, []errors.Pas
 	return val, nil
 }
 
+// PrepareEval sets up the globals node -e/-p code sees (require, module,
+// exports, __filename, __dirname) before it runs as a script.
+func PrepareEval(p *driver.Paserati) error {
+	_, err := loaderFor(p).callInternal("prepareEval")
+	return err
+}
+
 // jsInternals loads the node:module shim (once) and returns the loader
 // entry points it registered.
 func (l *cjsLoader) jsInternals() (vm.Value, error) {

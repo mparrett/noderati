@@ -212,5 +212,6 @@ func installModules(p *driver.Paserati) {
 	// docs/real-node-plan.md's Phase 3 section. node_modules resolution
 	// now always loads the real proper-lockfile package.
 	declareMiscModules()
+	declareTestRunner()
 	declareCJSInterop(p)
 }

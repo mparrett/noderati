@@ -118,7 +118,16 @@ func runEval(execPath, source string, print bool, rest []string) int {
 	argv := append([]string{execPath}, rest...)
 	p := newHost(argv)
 	p.SetSkipTypeCheck(true)
-	val, errs := p.RunCode(source, driver.RunOptions{Filename: "[eval]", Script: false, ModuleName: "[eval]"})
+	// Like Node: code with import/export runs as an ES module, anything
+	// else as a script with CommonJS's require/module/exports globals.
+	script := !host.IsESMEntry("[eval].js", source)
+	if script {
+		if err := host.PrepareEval(p); err != nil {
+			fmt.Fprintf(os.Stderr, "noderati: %s\n", err)
+			return 1
+		}
+	}
+	val, errs := p.RunCode(source, driver.RunOptions{Filename: "[eval]", Script: script, ModuleName: "[eval]"})
 	if len(errs) > 0 && !host.HandleTopLevelErrors(p, errs) {
 		errors.DisplayErrors(errs, source)
 		return host.ExitAfterUncaught(p)
