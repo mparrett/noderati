@@ -627,7 +627,12 @@ export function findPackageJSON(specifier, base = "data:") {
 let sourceMapsSupport = { enabled: false, nodeModules: false, generatedCode: false };
 
 export function getSourceMapsSupport() {
-  return Object.assign(Object.create(null), sourceMapsSupport);
+  const enabled = !!process.sourceMapsEnabled;
+  return Object.assign(Object.create(null), {
+    enabled,
+    nodeModules: enabled && sourceMapsSupport.nodeModules,
+    generatedCode: enabled && sourceMapsSupport.generatedCode,
+  });
 }
 
 export function setSourceMapsSupport(enabled, options = {}) {
@@ -640,6 +645,7 @@ export function setSourceMapsSupport(enabled, options = {}) {
     nodeModules: enabled && !!(options && options.nodeModules),
     generatedCode: enabled && !!(options && options.generatedCode),
   };
+  if (typeof process.setSourceMapsEnabled === "function") process.setSourceMapsEnabled(enabled);
 }
 
 export function findSourceMap(path) {

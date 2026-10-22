@@ -119,15 +119,14 @@ func runEval(execPath, source string, print bool, rest []string) int {
 	p := newHost(argv)
 	p.SetSkipTypeCheck(true)
 	val, errs := p.RunCode(source, driver.RunOptions{Filename: "[eval]", Script: false, ModuleName: "[eval]"})
-	if len(errs) > 0 {
+	if len(errs) > 0 && !host.HandleTopLevelErrors(p, errs) {
 		errors.DisplayErrors(errs, source)
-		return 1
+		return host.ExitAfterUncaught(p)
 	}
-	drainAsync(p)
 	if print && val != vm.Undefined {
 		fmt.Println(val.Inspect())
 	}
-	return host.ProcessExitCode(p)
+	return host.Finish(p)
 }
 
 func runFile(execPath, filename string, extra []string) int {
@@ -150,34 +149,17 @@ func runFile(execPath, filename string, extra []string) int {
 
 	var val vm.Value
 	var errs []errors.PaseratiError
-	if ext == ".ts" || ext == ".mts" || ext == ".mjs" || looksLikeESM(source) {
+	if ext == ".ts" || ext == ".mts" || host.IsESMEntry(abs, source) {
 		val, errs = p.RunCode(source, driver.RunOptions{ModuleName: abs})
 	} else {
 		val, errs = host.RunCJS(p, source, abs)
 	}
 	_ = val
-	if len(errs) > 0 {
+	if len(errs) > 0 && !host.HandleTopLevelErrors(p, errs) {
 		errors.DisplayErrors(errs, source)
-		return 1
+		return host.ExitAfterUncaught(p)
 	}
-	drainAsync(p)
-	return host.ProcessExitCode(p)
-}
-
-func drainAsync(p *driver.Paserati) {
-	if vmInst := p.GetVM(); vmInst != nil {
-		vmInst.DrainUntilIdle()
-	}
-}
-
-func looksLikeESM(source string) bool {
-	for _, line := range strings.Split(source, "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "import ") || strings.HasPrefix(trim, "export ") {
-			return true
-		}
-	}
-	return false
+	return host.Finish(p)
 }
 
 func runREPL(execPath string) int {
