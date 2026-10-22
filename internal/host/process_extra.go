@@ -521,7 +521,7 @@ func hasExecArg(flag string) bool {
 // default handler does (unless --no-warnings).
 func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 	rt := vmInst.GetAsyncRuntime()
-	hinted := false
+	hinted, hintedDeprecation := false, false
 	proc.SetOwn("emitWarning", vm.NewNativeFunction(4, false, "emitWarning", func(args []vm.Value) (vm.Value, error) {
 		warning := argAt(args, 0)
 		typ, code, detail := "Warning", vm.Undefined, vm.Undefined
@@ -589,7 +589,12 @@ func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 					line += "\n" + d.ToString()
 				}
 				fmt.Fprintln(os.Stderr, line)
-				if !hinted && !hasExecArg("--trace-warnings") {
+				if n.ToString() == "DeprecationWarning" {
+					if !hintedDeprecation && !hasExecArg("--trace-deprecation") {
+						hintedDeprecation = true
+						fmt.Fprintln(os.Stderr, "(Use `node --trace-deprecation ...` to show where the warning was created)")
+					}
+				} else if !hinted && !hasExecArg("--trace-warnings") {
 					hinted = true
 					fmt.Fprintln(os.Stderr, "(Use `node --trace-warnings ...` to show where the warning was created)")
 				}
@@ -982,12 +987,19 @@ func HandleUncaughtException(vmInst *vm.VM, exception vm.Value) bool {
 			if !cb.IsCallable() {
 				continue
 			}
-			handled = true
-			if _, err := vmInst.Call(cb, vm.Undefined, []vm.Value{exception}); err != nil {
+			res, err := vmInst.Call(cb, vm.Undefined, []vm.Value{exception})
+			if err != nil {
 				return false
 			}
+			// An explicit false (node:domain's handler with no active
+			// domain) passes the exception on.
+			if res.Type() != vm.TypeBoolean || res.IsTruthy() {
+				handled = true
+			}
 		}
-		return handled
+		if handled {
+			return true
+		}
 	}
 	procVal, ok := vmInst.GetGlobal("process")
 	if !ok {

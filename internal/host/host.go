@@ -211,5 +211,6 @@ func installModules(p *driver.Paserati) {
 	// (auth-storage.js, settings-manager.js, trust-manager.js) — see
 	// docs/real-node-plan.md's Phase 3 section. node_modules resolution
 	// now always loads the real proper-lockfile package.
+	declareMiscModules()
 	declareCJSInterop(p)
 }
