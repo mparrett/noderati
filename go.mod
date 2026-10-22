@@ -4,6 +4,7 @@ go 1.27.1
 
 require (
 	github.com/fsnotify/fsnotify v1.10.0
+	github.com/nlnwa/whatwg-url v0.6.2
 	github.com/nooga/paserati v0.0.0
 	github.com/tetratelabs/wazero v1.12.0
 	golang.org/x/net v0.56.0
@@ -12,6 +13,7 @@ require (
 )
 
 require (
+	github.com/bits-and-blooms/bitset v1.20.0 // indirect
 	github.com/dlclark/regexp2 v1.11.5 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	golang.org/x/text v0.41.0 // indirect

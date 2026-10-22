@@ -16,6 +16,7 @@ import fs from "node:fs";
 
 const kReadableOperator = {
   deepStrictEqual: "Expected values to be strictly deep-equal:",
+  partialDeepStrictEqual: "Expected values to be partially and strictly deep-equal:",
   strictEqual: "Expected values to be strictly equal:",
   strictEqualObject: 'Expected "actual" to be reference-equal to "expected":',
   deepEqual: "Expected values to be loosely deep-equal:",
@@ -167,9 +168,9 @@ class AssertionError extends Error {
     const { actual, expected } = options;
     let msg;
     if (message != null) {
-      if (operator === "deepStrictEqual" || operator === "strictEqual") msg = createErrDiff(actual, expected, operator, String(message));
+      if (operator === "deepStrictEqual" || operator === "strictEqual" || operator === "partialDeepStrictEqual") msg = createErrDiff(actual, expected, operator, String(message));
       else msg = String(message);
-    } else if (operator === "deepStrictEqual" || operator === "strictEqual") {
+    } else if (operator === "deepStrictEqual" || operator === "strictEqual" || operator === "partialDeepStrictEqual") {
       msg = createErrDiff(actual, expected, operator);
     } else if (operator === "notDeepStrictEqual" || operator === "notStrictEqual") {
       let base = kReadableOperator[operator];
@@ -377,6 +378,67 @@ function notDeepStrictEqual(actual, expected, message) {
   if (arguments.length < 2) throw missingArgs("actual", "expected");
   if (isDeepStrictEqual(actual, expected)) {
     innerFail({ actual, expected, message, operator: "notDeepStrictEqual", stackStartFn: notDeepStrictEqual });
+  }
+}
+
+// isPartialStrictEqual: expected is a structural subset of actual -
+// every own enumerable key of expected is present in actual and itself
+// partially equal, arrays (and typed arrays) are matched as ordered
+// subsequences, Sets and Maps by membership.
+function isPartialStrictEqual(actual, expected) {
+  if (expected === null || (typeof expected !== "object" && typeof expected !== "function")) return Object.is(actual, expected);
+  if (typeof expected === "function") return actual === expected;
+  if (actual === null || typeof actual !== "object") return false;
+  if (actual === expected) return true;
+  if (Array.isArray(expected) || ArrayBuffer.isView(expected)) {
+    if (Array.isArray(expected) !== Array.isArray(actual) || ArrayBuffer.isView(expected) !== ArrayBuffer.isView(actual)) return false;
+    let i = 0;
+    for (const e of expected) {
+      while (i < actual.length && !isPartialStrictEqual(actual[i], e)) i++;
+      if (i === actual.length) return false;
+      i++;
+    }
+    return true;
+  }
+  if (expected instanceof Set) {
+    if (!(actual instanceof Set)) return false;
+    for (const e of expected) {
+      if (actual.has(e)) continue;
+      if (e === null || typeof e !== "object") return false;
+      let found = false;
+      for (const a of actual) if (isPartialStrictEqual(a, e)) { found = true; break; }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (expected instanceof Map) {
+    if (!(actual instanceof Map)) return false;
+    for (const [k, v] of expected) {
+      if (!actual.has(k) || !isPartialStrictEqual(actual.get(k), v)) return false;
+    }
+    return true;
+  }
+  if (expected instanceof Date) {
+    if (!(actual instanceof Date) || actual.getTime() !== expected.getTime()) return false;
+  } else if (expected instanceof RegExp) {
+    if (!(actual instanceof RegExp) || actual.source !== expected.source || actual.flags !== expected.flags || actual.lastIndex !== expected.lastIndex) return false;
+  } else if (types.isNativeError(expected) || expected instanceof Error) {
+    if (!(actual instanceof Error) || actual.name !== expected.name || actual.message !== expected.message) return false;
+  } else if (types.isBoxedPrimitive(expected)) {
+    if (!types.isBoxedPrimitive(actual) || !Object.is(actual.valueOf(), expected.valueOf())) return false;
+  }
+  for (const key of Reflect.ownKeys(expected)) {
+    if (!Object.prototype.propertyIsEnumerable.call(expected, key)) continue;
+    if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
+    if (!isPartialStrictEqual(actual[key], expected[key])) return false;
+  }
+  return true;
+}
+
+function partialDeepStrictEqual(actual, expected, message = undefined) {
+  if (arguments.length < 2) throw missingArgs("actual", "expected");
+  if (!isPartialStrictEqual(actual, expected)) {
+    innerFail({ actual, expected, message, operator: "partialDeepStrictEqual", stackStartFn: partialDeepStrictEqual });
   }
 }
 
@@ -645,9 +707,47 @@ function strict(...args) {
   innerOk(strict, args.length, ...args);
 }
 
+// Assert: assertion functions bound to per-instance options. strict
+// (the default) maps equal/deepEqual/... to their strict forms; diff picks
+// the AssertionError diff mode.
+const assertMethodNames = ["deepEqual", "deepStrictEqual", "doesNotMatch", "doesNotReject", "doesNotThrow", "equal", "fail",
+  "ifError", "match", "notDeepEqual", "notDeepStrictEqual", "notEqual", "notStrictEqual", "ok", "partialDeepStrictEqual",
+  "rejects", "strictEqual", "throws"];
+class Assert {
+  constructor(options = {}) {
+    if (new.target === undefined) {
+      const err = new TypeError("Class constructor Assert cannot be invoked without \x60new\x60");
+      err.code = "ERR_CONSTRUCT_CALL_REQUIRED";
+      throw err;
+    }
+    if (options === null || typeof options !== "object") options = {};
+    const { diff = "simple", strict = true, skipPrototype = false } = options;
+    if (diff !== "simple" && diff !== "full") {
+      const err = new TypeError("The property 'options.diff' must be one of: 'simple', 'full'. Received " + inspectValue(diff));
+      err.code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    Object.defineProperty(this, kOptions, { value: { diff, strict: !!strict, skipPrototype: !!skipPrototype } });
+    this.AssertionError = AssertionError;
+    if (strict) {
+      this.equal = this.strictEqual;
+      this.deepEqual = this.deepStrictEqual;
+      this.notEqual = this.notStrictEqual;
+      this.notDeepEqual = this.notDeepStrictEqual;
+    }
+  }
+}
+const kOptions = Symbol("options");
+const methodImpls = { deepEqual, deepStrictEqual, doesNotMatch, doesNotReject, doesNotThrow, equal, fail, ifError, match,
+  notDeepEqual, notDeepStrictEqual, notEqual, notStrictEqual, ok, partialDeepStrictEqual, rejects, strictEqual, throws };
+for (const name of assertMethodNames) {
+  Object.defineProperty(Assert.prototype, name, { value: methodImpls[name], writable: true, configurable: true, enumerable: false });
+}
+
 Object.assign(assert, {
   ok, fail, equal, notEqual, deepEqual, notDeepEqual, deepStrictEqual, notDeepStrictEqual, strictEqual,
   notStrictEqual, throws, rejects, doesNotThrow, doesNotReject, ifError, match, doesNotMatch, AssertionError,
+  partialDeepStrictEqual, Assert,
 });
 Object.assign(strict, assert, {
   equal: strictEqual, deepEqual: deepStrictEqual, notEqual: notStrictEqual, notDeepEqual: notDeepStrictEqual,
@@ -656,7 +756,8 @@ assert.strict = strict;
 strict.strict = strict;
 
 export { AssertionError, ok, fail, equal, notEqual, deepEqual, notDeepEqual, deepStrictEqual, notDeepStrictEqual,
-  strictEqual, notStrictEqual, throws, rejects, doesNotThrow, doesNotReject, ifError, match, doesNotMatch, strict };
+  strictEqual, notStrictEqual, throws, rejects, doesNotThrow, doesNotReject, ifError, match, doesNotMatch, strict,
+  partialDeepStrictEqual, Assert };
 export default assert;
 `
 

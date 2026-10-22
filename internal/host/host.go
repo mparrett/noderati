@@ -29,12 +29,12 @@ func New(argv []string) *driver.Paserati {
 	installUtilNatives(p)
 	installFSPromisesAlias(p)
 	installFSRealpathNative(p)
-	installURLSearchParamsIteration(p)
 	installFileGlobal(p)
 	installMessagePortGlobal(p)
 	installEventGlobals(p)
 	installWebAssemblyGlobal(p)
 	installDOMExceptionGlobal(p)
+	installWebGlobals(p)
 	installPromiseWithResolvers(p)
 	installQueueMicrotask(p)
 	installSetImmediate(p)
@@ -46,6 +46,7 @@ func New(argv []string) *driver.Paserati {
 	p.AddResolver(NewJSShimResolver())
 	p.AddResolver(NewOSPathResolver())
 	p.AddResolver(NewNodeMissingResolver())
+	installWHATWGURL(p)
 	return p
 }
 
@@ -215,5 +216,7 @@ func installModules(p *driver.Paserati) {
 	declareTestRunner()
 	declareWASI()
 	declareREPL()
+	declareURLPattern()
+	declareWebGlobals()
 	declareCJSInterop(p)
 }

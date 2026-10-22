@@ -32,7 +32,7 @@ func TestQuerystringStringify(t *testing.T) {
 
 	js := `
 		import { stringify } from "querystring";
-		stringify("a", "1", "b", "2")
+		stringify({ a: 1, b: "2" })
 	`
 	val, errs := p.RunCode(js, driver.RunOptions{})
 	if len(errs) > 0 {
@@ -68,7 +68,7 @@ func TestQuerystringNodeAlias(t *testing.T) {
 
 	js := `
 		import qs from "node:querystring";
-		qs.stringify("x", "y")
+		qs.stringify({ x: "y" })
 	`
 	val, errs := p.RunCode(js, driver.RunOptions{})
 	if len(errs) > 0 {
