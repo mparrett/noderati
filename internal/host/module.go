@@ -858,10 +858,10 @@ native.register({
   createRequire,
   // node -e / -p: the code runs as a script with require, module,
   // exports, __filename and __dirname as globals.
-  prepareEval() {
+  prepareEval(name) {
     const cwd = process.cwd();
-    const module = new Module("[eval]");
-    module.filename = pathJoin(cwd, "[eval]");
+    const module = new Module(name);
+    module.filename = pathJoin(cwd, name);
     module.paths = Module._nodeModulePaths(cwd);
     const require = makeRequireFunction(module);
     const define = (name, value) => Object.defineProperty(globalThis, name,
@@ -869,7 +869,7 @@ native.register({
     define("module", module);
     define("exports", module.exports);
     define("require", require);
-    define("__filename", "[eval]");
+    define("__filename", name);
     define("__dirname", ".");
   },
 });

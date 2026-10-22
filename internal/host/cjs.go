@@ -168,8 +168,8 @@ func RunCJS(p *driver.Paserati, source, filename string) (vm.Value, []errors.Pas
 
 // PrepareEval sets up the globals node -e/-p code sees (require, module,
 // exports, __filename, __dirname) before it runs as a script.
-func PrepareEval(p *driver.Paserati) error {
-	_, err := loaderFor(p).callInternal("prepareEval")
+func PrepareEval(p *driver.Paserati, name string) error {
+	_, err := loaderFor(p).callInternal("prepareEval", vm.NewString(name))
 	return err
 }
 
@@ -365,6 +365,20 @@ func declareCJSNatives(p *driver.Paserati, l *cjsLoader) {
 				return vm.NewString(found), nil
 			}
 			return vm.Undefined, nil
+		}))
+		// syntaxCheck(source): undefined when source parses as a script,
+		// else {message, recoverable}; recoverable means the input merely
+		// ended early (an open block, call or template), which the REPL
+		// answers by reading another line.
+		m.Const("syntaxCheck", fn("syntaxCheck", 1, func(args []vm.Value) (vm.Value, error) {
+			msg, recoverable, ok := syntaxCheck(str(args, 0))
+			if ok {
+				return vm.Undefined, nil
+			}
+			obj := vm.NewObject(vmInst.ObjectPrototype).AsPlainObject()
+			obj.SetOwn("message", vm.NewString(msg))
+			obj.SetOwn("recoverable", vm.BooleanValue(recoverable))
+			return vm.NewValueFromPlainObject(obj), nil
 		}))
 		m.Const("hasTopLevelAwait", fn("hasTopLevelAwait", 1, func(args []vm.Value) (vm.Value, error) {
 			data, err := os.ReadFile(str(args, 0))

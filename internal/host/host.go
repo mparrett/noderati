@@ -214,5 +214,6 @@ func installModules(p *driver.Paserati) {
 	declareMiscModules()
 	declareTestRunner()
 	declareWASI()
+	declareREPL()
 	declareCJSInterop(p)
 }

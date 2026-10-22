@@ -2,6 +2,7 @@ package host
 
 import (
 	"reflect"
+	"strings"
 
 	"github.com/nooga/paserati/pkg/driver"
 	"github.com/nooga/paserati/pkg/lexer"
@@ -122,4 +123,25 @@ func hasTopLevelAwait(source string) bool {
 		walk(stmt)
 	}
 	return found
+}
+
+// syntaxCheck parses source as a script. On failure it reports the first
+// error and whether it sits at the very end of the input (so more input
+// could complete it).
+func syntaxCheck(source string) (msg string, recoverable bool, ok bool) {
+	_, errs := parser.NewParser(lexer.NewLexer(source)).ParseProgram()
+	if len(errs) == 0 {
+		return "", false, true
+	}
+	e := errs[0]
+	msg = e.Message()
+	switch {
+	case strings.Contains(msg, "Unterminated template"), strings.Contains(msg, "Unterminated multiline comment"):
+		recoverable = true
+	case strings.Contains(msg, "Unterminated string"):
+		recoverable = false
+	default:
+		recoverable = e.Pos().StartPos >= len(strings.TrimRight(source, " \t\r\n"))
+	}
+	return msg, recoverable, false
 }
