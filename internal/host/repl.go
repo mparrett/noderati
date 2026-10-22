@@ -9,6 +9,7 @@ package host
 const replShim = `import { Interface } from "node:readline";
 import util from "node:util";
 import fs from "node:fs";
+import nodeModule from "node:module";
 import * as native from "noderati-internal-cjs";
 
 const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
@@ -318,7 +319,18 @@ function start(prompt, source, evalFn, useGlobal, ignoreUndefined, replMode) {
 }
 
 export { start, writer, REPLServer, REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable, isValidSyntax };
-export default { start, writer, REPLServer, REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable, isValidSyntax };
+const replExports = { start, writer, REPLServer, REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable, isValidSyntax };
+let builtinModulesOverride;
+Object.defineProperty(replExports, "builtinModules", {
+  get() {
+    if (builtinModulesOverride !== undefined) return builtinModulesOverride;
+    return nodeModule.builtinModules.filter((m) => m[0] !== "_" && !m.startsWith("node:"));
+  },
+  set(v) { builtinModulesOverride = v; },
+  enumerable: false,
+  configurable: true,
+});
+export default replExports;
 `
 
 func declareREPL() {
