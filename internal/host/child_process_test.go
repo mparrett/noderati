@@ -172,3 +172,16 @@ globalThis.__cpResult = finished;
 		t.Errorf("got  %s\nwant %s", val.ToString(), want)
 	}
 }
+
+// spawn() children carry Node's spawnfile/spawnargs/connected; with
+// shell: true they name the shell. Expected values from real Node v26.
+func TestChildProcessSpawnArgs(t *testing.T) {
+	got, _ := runCJSFiles(t, map[string]string{"main.cjs": `
+const cp = require("child_process");
+const c = cp.spawn("true"); const s = cp.spawn("echo a", { shell: true });
+module.exports = JSON.stringify([c.spawnargs, c.spawnfile, c.connected, s.spawnargs, s.spawnfile]);
+`}, "main.cjs")
+	if want := `[["true"],"true",false,["/bin/sh","-c","echo a"],"/bin/sh"]`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

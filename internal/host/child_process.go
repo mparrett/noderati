@@ -351,6 +351,15 @@ func spawnProcessWith(vmInst *vm.VM, command string, args []string, optsVal vm.V
 	child.SetOwn("exitCode", vm.Null)
 	child.SetOwn("signalCode", vm.Null)
 	child.SetOwn("spawnfile", vm.NewString(command))
+	spawnargs := vm.NewArray()
+	spawnargs.AsArray().Append(vm.NewString(command))
+	for _, a := range args {
+		spawnargs.AsArray().Append(vm.NewString(a))
+	}
+	child.SetOwn("spawnargs", spawnargs)
+	if _, ok := child.GetOwn("connected"); !ok {
+		child.SetOwn("connected", vm.False)
+	}
 
 	// kill([signal]) sends a real signal (SIGTERM by default, like Node)
 	// rather than always SIGKILL, and reports whether it was delivered.
