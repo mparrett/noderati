@@ -465,6 +465,17 @@ EventEmitter.getEventListeners = getEventListeners;
 // context (for async_hooks tracing) - implemented here by delegating
 // to the real AsyncResource this module already imports, rather than
 // reimplementing async-context tracking from scratch.
+const kAsyncResource = Symbol("kAsyncResource");
+const kEventEmitter = Symbol("kEventEmitter");
+class EventEmitterReferencingAsyncResource extends AsyncResource {
+  constructor(ee, type, options) {
+    super(type, options);
+    this[kEventEmitter] = ee;
+  }
+  get eventEmitter() {
+    return this[kEventEmitter];
+  }
+}
 class EventEmitterAsyncResource extends EventEmitter {
   constructor(options) {
     let name = "EventEmitterAsyncResource";
@@ -479,7 +490,10 @@ class EventEmitterAsyncResource extends EventEmitter {
       emitterOptions = rest;
     }
     super(emitterOptions);
-    this.asyncResource = new AsyncResource(name, asyncResourceOptions);
+    Object.defineProperty(this, kAsyncResource, { value: new EventEmitterReferencingAsyncResource(this, name, asyncResourceOptions) });
+  }
+  get asyncResource() {
+    return this[kAsyncResource];
   }
   emit(...args) {
     return this.asyncResource.runInAsyncScope(() => super.emit(...args), this);
@@ -499,7 +513,11 @@ EventEmitter.EventEmitterAsyncResource = EventEmitterAsyncResource;
 const captureRejectionSymbol = kRejection;
 const usingDomains = false;
 const init = EventEmitter.init;
-export { EventEmitter, EventEmitterAsyncResource, getMaxListeners, setMaxListeners, defaultMaxListeners, addAbortListener,
+const kMaxEventTargetListeners = Symbol("events.maxEventTargetListeners");
+const kMaxEventTargetListenersWarned = Symbol("events.maxEventTargetListenersWarned");
+EventEmitter.kMaxEventTargetListeners = kMaxEventTargetListeners;
+EventEmitter.kMaxEventTargetListenersWarned = kMaxEventTargetListenersWarned;
+export { kMaxEventTargetListeners, kMaxEventTargetListenersWarned, EventEmitter, EventEmitterAsyncResource, getMaxListeners, setMaxListeners, defaultMaxListeners, addAbortListener,
   once, on, errorMonitor, captureRejectionSymbol, getEventListeners, listenerCount, usingDomains, init };
 export default EventEmitter;
 `

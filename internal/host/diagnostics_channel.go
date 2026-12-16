@@ -41,12 +41,69 @@ const diagnosticsChannelShim = `class Channel {
     this._subscribers.splice(i, 1);
     return true;
   }
-  bindStore(_store, _transform) {
-    // AsyncLocalStorage integration -- not implemented, no-op.
+  // bindStore ties an AsyncLocalStorage to the channel: runStores and
+  // withStoreScope enter it with transform(message) while publishing.
+  bindStore(store, transform) {
+    if (!this._stores) this._stores = new Map();
+    this._stores.set(store, transform);
   }
-  unbindStore() {}
-  runStores(_context, fn, thisArg, ...args) {
-    return fn.apply(thisArg, args);
+  unbindStore(store) {
+    if (!this._stores || !this._stores.has(store)) return false;
+    this._stores.delete(store);
+    return true;
+  }
+  runStores(data, fn, thisArg, ...args) {
+    let run = () => {
+      this.publish(data);
+      return fn.apply(thisArg, args);
+    };
+    if (this._stores) {
+      for (const [store, transform] of this._stores) {
+        const next = run;
+        run = () => {
+          let value = data;
+          if (typeof transform === "function") {
+            try {
+              value = transform(data);
+            } catch (err) {
+              process.nextTick(() => { throw err; });
+              return next();
+            }
+          }
+          return store.run(value, next);
+        };
+      }
+    }
+    return run();
+  }
+  withStoreScope(data) {
+    return new RunStoresScope(this, data);
+  }
+}
+
+class RunStoresScope {
+  constructor(channel, data) {
+    this._restore = [];
+    if (channel._stores) {
+      for (const [store, transform] of channel._stores) {
+        this._restore.push([store, store.getStore()]);
+        let value = data;
+        if (typeof transform === "function") {
+          try {
+            value = transform(data);
+          } catch (err) {
+            process.nextTick(() => { throw err; });
+            continue;
+          }
+        }
+        store.enterWith(value);
+      }
+    }
+    channel.publish(data);
+  }
+  [Symbol.dispose]() {
+    for (const [store, prev] of this._restore.reverse()) store.enterWith(prev);
+    this._restore = [];
   }
 }
 
@@ -179,7 +236,64 @@ export function tracingChannel(nameOrChannels) {
   return new TracingChannel(nameOrChannels);
 }
 
-export default { channel, hasSubscribers, subscribe, unsubscribe, tracingChannel, Channel, TracingChannel };
+// BoundedChannel: a start/end channel pair around a synchronous scope.
+class BoundedChannel {
+  constructor(nameOrChannels) {
+    if (typeof nameOrChannels === "string") {
+      this.start = channel("tracing:" + nameOrChannels + ":start");
+      this.end = channel("tracing:" + nameOrChannels + ":end");
+    } else if (nameOrChannels !== null && typeof nameOrChannels === "object") {
+      this.start = nameOrChannels.start;
+      this.end = nameOrChannels.end;
+    } else {
+      const desc = nameOrChannels === undefined || nameOrChannels === null ? String(nameOrChannels) :
+        "type " + typeof nameOrChannels + " (" + String(nameOrChannels) + ")";
+      const err = new TypeError("The \"nameOrChannels\" argument must be of type string or an instance of BoundedChannel or Object. Received " + desc);
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+  }
+  get hasSubscribers() {
+    return this.start.hasSubscribers || this.end.hasSubscribers;
+  }
+  subscribe(handlers) {
+    if (handlers.start) this.start.subscribe(handlers.start);
+    if (handlers.end) this.end.subscribe(handlers.end);
+  }
+  unsubscribe(handlers) {
+    let done = true;
+    if (handlers.start && !this.start.unsubscribe(handlers.start)) done = false;
+    if (handlers.end && !this.end.unsubscribe(handlers.end)) done = false;
+    return done;
+  }
+  withScope(context = {}) {
+    const scope = this.start.withStoreScope(context);
+    const end = this.end;
+    return {
+      [Symbol.dispose]() {
+        end.publish(context);
+        scope[Symbol.dispose]();
+      },
+    };
+  }
+  run(context, fn, thisArg, ...args) {
+    if (context === undefined) context = {};
+    const scope = this.withScope(context);
+    try {
+      return fn.apply(thisArg, args);
+    } finally {
+      scope[Symbol.dispose]();
+    }
+  }
+}
+Object.defineProperty(BoundedChannel.prototype.withScope, "length", { value: 0 });
+
+export function boundedChannel(nameOrChannels) {
+  return new BoundedChannel(nameOrChannels);
+}
+
+export { Channel, BoundedChannel };
+export default { channel, hasSubscribers, subscribe, unsubscribe, tracingChannel, boundedChannel, Channel, BoundedChannel };
 `
 
 func declareDiagnosticsChannel() {

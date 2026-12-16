@@ -321,7 +321,8 @@ func TestNodeModulesResolverCircularRequireThroughSelfSymlink(t *testing.T) {
 		t.Fatalf("Symlink: %v", err)
 	}
 
-	p := driver.NewPaserati()
+	p := New([]string{"noderati"})
+	p.SetSkipTypeCheck(true)
 	val, errs := RunCJS(p, `module.exports = require("pkg-a").mark;`, filepath.Join(root, "entry.js"))
 	if len(errs) > 0 {
 		t.Fatalf("RunCJS: %v", errs[0])

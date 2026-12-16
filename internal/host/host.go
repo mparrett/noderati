@@ -23,6 +23,8 @@ func New(argv []string) *driver.Paserati {
 	}
 	installBufferGlobal(p)
 	installOSConstants(p)
+	installPathExtras(p)
+	installProcessExtras(p)
 	installBufferExtras(p)
 	installUtilLazyExtras(p)
 	installVMExtras(p)
@@ -33,13 +35,13 @@ func New(argv []string) *driver.Paserati {
 	installFSPromisesAlias(p)
 	installFSRealpathNative(p)
 	installFSLazyExtras(p)
-	installURLExports(p)
 	installFileGlobal(p)
 	installStreamWebGlobals(p)
 	installMessagePortGlobal(p)
 	installEventGlobals(p)
 	installWebAssemblyGlobal(p)
 	installDOMExceptionGlobal(p)
+	installWebGlobals(p)
 	installPromiseWithResolvers(p)
 	installQueueMicrotask(p)
 	installSetImmediate(p)
@@ -53,6 +55,7 @@ func New(argv []string) *driver.Paserati {
 	p.AddResolver(NewJSShimResolver())
 	p.AddResolver(NewOSPathResolver())
 	p.AddResolver(NewNodeMissingResolver())
+	installWHATWGURL(p)
 	return p
 }
 
@@ -221,5 +224,11 @@ func installModules(p *driver.Paserati) {
 	// (auth-storage.js, settings-manager.js, trust-manager.js) — see
 	// docs/real-node-plan.md's Phase 3 section. node_modules resolution
 	// now always loads the real proper-lockfile package.
+	declareMiscModules()
+	declareTestRunner()
+	declareWASI()
+	declareREPL()
+	declareURLPattern()
+	declareWebGlobals()
 	declareCJSInterop(p)
 }
