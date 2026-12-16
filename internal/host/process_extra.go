@@ -3,6 +3,7 @@ package host
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"os/user"
@@ -28,6 +29,7 @@ type processState struct {
 	sourceMaps      [3]bool // enabled, nodeModules, generatedCode
 	moduleLoadList  *vm.ArrayObject
 	finalizers      []processFinalizer
+	exitCode        vm.Value // process.exitCode (undefined, null or an integer)
 }
 
 type processFinalizer struct {
@@ -93,7 +95,17 @@ func installProcessExtras(p *driver.Paserati) {
 	}
 	typeErr := func(code, msg string) error { return newNodeTypeError(vmInst, code, msg) }
 
-	proc.SetOwn("exitCode", vm.Undefined)
+	state.exitCode = vm.Undefined
+	{
+		w, e, c := true, false, false
+		proc.DefineOwnPropertyByKey(vm.NewSymbolKey(vmInst.SymbolToStringTag), vm.NewString("process"), &w, &e, &c)
+	}
+	yes := true
+	proc.DefineAccessorProperty("exitCode",
+		vm.NewNativeFunction(0, false, "get", func(_ []vm.Value) (vm.Value, error) { return state.exitCode, nil }), true,
+		vm.NewNativeFunction(1, false, "set", func(args []vm.Value) (vm.Value, error) {
+			return vm.Undefined, setProcessExitCode(vmInst, argAt(args, 0))
+		}), true, &yes, &yes)
 	proc.SetOwn("ppid", vm.NumberValue(float64(os.Getppid())))
 	argv0 := "node"
 	if len(os.Args) > 0 {
@@ -121,7 +133,7 @@ func installProcessExtras(p *driver.Paserati) {
 		{"inspector", vm.False}, {"debug", vm.False}, {"uv", vm.True}, {"ipv6", vm.True},
 		{"tls_alpn", vm.True}, {"tls_sni", vm.True}, {"tls_ocsp", vm.False}, {"tls", vm.True},
 		{"openssl_is_boringssl", vm.False}, {"cached_builtins", vm.False}, {"require_module", vm.True},
-		{"quic", vm.False}, {"typescript", vm.NewString("transform")},
+		{"quic", vm.False}, {"typescript", vm.NewString("strip")},
 	} {
 		features.SetOwn(kv.k, kv.v)
 	}
@@ -429,7 +441,7 @@ func installProcessExtras(p *driver.Paserati) {
 		return stdin, nil
 	})
 
-	yes := true
+	yes = true
 	proc.DefineAccessorProperty("sourceMapsEnabled",
 		vm.NewNativeFunction(0, false, "get sourceMapsEnabled", func(_ []vm.Value) (vm.Value, error) {
 			return vm.BooleanValue(state.sourceMaps[0]), nil
@@ -484,7 +496,9 @@ func installProcessExtras(p *driver.Paserati) {
 	// process.exit(code): records the code, emits 'exit' once, then exits.
 	method("exit", 1, func(args []vm.Value) (vm.Value, error) {
 		if c := argAt(args, 0); !c.IsUndefined() {
-			proc.SetOwn("exitCode", c)
+			if err := setProcessExitCode(vmInst, c); err != nil {
+				return vm.Undefined, err
+			}
 		}
 		code := ProcessExitCodeVM(vmInst)
 		emitProcessExit(vmInst, code)
@@ -528,7 +542,7 @@ func hasExecArg(flag string) bool {
 // default handler does (unless --no-warnings).
 func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 	rt := vmInst.GetAsyncRuntime()
-	hinted, hintedDeprecation := false, false
+	hinted := false
 	proc.SetOwn("emitWarning", vm.NewNativeFunction(4, false, "emitWarning", func(args []vm.Value) (vm.Value, error) {
 		warning := argAt(args, 0)
 		typ, code, detail := "Warning", vm.Undefined, vm.Undefined
@@ -596,14 +610,17 @@ func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 					line += "\n" + d.ToString()
 				}
 				fmt.Fprintln(os.Stderr, line)
-				if n.ToString() == "DeprecationWarning" {
-					if !hintedDeprecation && !hasExecArg("--trace-deprecation") {
-						hintedDeprecation = true
-						fmt.Fprintln(os.Stderr, "(Use `node --trace-deprecation ...` to show where the warning was created)")
+				// One hint per process, naming the flag for the first
+				// warning shown (Node's traceWarningHelperShown).
+				if !hinted {
+					flag := "--trace-warnings"
+					if n.ToString() == "DeprecationWarning" {
+						flag = "--trace-deprecation"
 					}
-				} else if !hinted && !hasExecArg("--trace-warnings") {
-					hinted = true
-					fmt.Fprintln(os.Stderr, "(Use `node --trace-warnings ...` to show where the warning was created)")
+					if !hasExecArg(flag) {
+						hinted = true
+						fmt.Fprintln(os.Stderr, "(Use `node "+flag+" ...` to show where the warning was created)")
+					}
 				}
 			}
 			emitOnObject(vmInst, proc, "warning", w)
@@ -882,7 +899,7 @@ func emitProcessExit(vmInst *vm.VM, code int) {
 	// Listeners see the final status in process.exitCode too (an uncaught
 	// exception's 1, process.exit(n)'s n).
 	if code != 0 {
-		proc.SetOwn("exitCode", vm.NumberValue(float64(code)))
+		processStateFor(vmInst).exitCode = vm.NumberValue(float64(code))
 	}
 	if listenerCount(proc, "exit") > 0 {
 		emitOnObject(vmInst, proc, "exit", vm.NumberValue(float64(code)))
@@ -903,10 +920,7 @@ func ProcessExitCodeVM(vmInst *vm.VM) int {
 	if proc == nil {
 		return 0
 	}
-	code, ok := proc.GetOwn("exitCode")
-	if !ok {
-		return 0
-	}
+	code := processStateFor(vmInst).exitCode
 	switch {
 	case code.IsNumber():
 		return int(code.ToFloat())
@@ -983,11 +997,7 @@ func HandleTopLevelErrors(p *driver.Paserati, errs []perrors.PaseratiError) bool
 // top-level exception has been reported, returning the status to exit with.
 func ExitAfterUncaught(p *driver.Paserati) int {
 	vmInst := p.GetVM()
-	if procVal, ok := vmInst.GetGlobal("process"); ok {
-		if proc := procVal.AsPlainObject(); proc != nil {
-			proc.SetOwn("exitCode", vm.NumberValue(1))
-		}
-	}
+	processStateFor(vmInst).exitCode = vm.NumberValue(1)
 	emitProcessExit(vmInst, 1)
 	return 1
 }
@@ -1028,4 +1038,30 @@ func HandleUncaughtException(vmInst *vm.VM, exception vm.Value) bool {
 	}
 	emitOnObject(vmInst, proc, "uncaughtException", exception, vm.NewString("uncaughtException"))
 	return true
+}
+
+// setProcessExitCode is process.exitCode's setter: like Node, an integer
+// (or a string of one), null or undefined.
+func setProcessExitCode(vmInst *vm.VM, v vm.Value) error {
+	if !isNullish(v) {
+		n := v
+		if v.IsString() {
+			f, err := strconv.ParseFloat(strings.TrimSpace(v.ToString()), 64)
+			if err != nil || strings.TrimSpace(v.ToString()) == "" {
+				return newNodeTypeError(vmInst, "ERR_INVALID_ARG_TYPE",
+					`The "code" argument must be of type number.`+receivedSuffix(vmInst, v))
+			}
+			n = vm.NumberValue(f)
+		} else if !v.IsNumber() {
+			return newNodeTypeError(vmInst, "ERR_INVALID_ARG_TYPE",
+				`The "code" argument must be of type number.`+receivedSuffix(vmInst, v))
+		}
+		if f := n.ToFloat(); f != math.Trunc(f) || math.IsInf(f, 0) {
+			return newErrorWithProps(vmInst, "RangeError",
+				fmt.Sprintf(`The value of "code" is out of range. It must be an integer. Received %s`, n.ToString()),
+				"code", "ERR_OUT_OF_RANGE")
+		}
+	}
+	processStateFor(vmInst).exitCode = v
+	return nil
 }
