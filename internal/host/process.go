@@ -92,13 +92,18 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 
 	stdoutObj := newStdioWritable(vmInstance, os.Stdout)
 	cols, tty := stdoutColumnsAndTTY()
-	stdoutObj.SetOwn("isTTY", tty)
+	// Like Node, isTTY is only present (true) on a terminal stream.
+	if tty.IsTruthy() {
+		stdoutObj.SetOwn("isTTY", tty)
+	}
 	if cols != vm.Undefined {
 		stdoutObj.SetOwn("columns", cols)
 	}
 
 	stderrObj := newStdioWritable(vmInstance, os.Stderr)
-	stderrObj.SetOwn("isTTY", stdinOrFdIsTTY(os.Stderr))
+	if t := stdinOrFdIsTTY(os.Stderr); t.IsTruthy() {
+		stderrObj.SetOwn("isTTY", t)
+	}
 
 	stdinObj := newStdinObject(vmInstance)
 
@@ -436,7 +441,9 @@ func writeCallback(args []vm.Value) vm.Value {
 func newStdinObject(vmInstance *vm.VM) *vm.PlainObject {
 	obj := newEventEmitterObject(vmInstance)
 	isTTY := stdinOrFdIsTTY(os.Stdin)
-	obj.SetOwn("isTTY", isTTY)
+	if isTTY.IsTruthy() {
+		obj.SetOwn("isTTY", isTTY)
+	}
 	obj.SetOwn("fd", vm.IntegerValue(0))
 	obj.SetOwn("isRaw", vm.False)
 	obj.SetOwn("readable", vm.True)
