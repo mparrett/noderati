@@ -39,12 +39,6 @@ func syncBuiltinESMExports(p *driver.Paserati) {
 	}
 }
 
-// stripTypeScriptTypes is module.stripTypeScriptTypes's strip-only mode.
-// Returns the stripped source, or a Node error code and message.
-func stripTypeScriptTypes(source string) (string, string, string) {
-	return "", "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX", "TypeScript type stripping is not supported by noderati"
-}
-
 // hasTopLevelAwait reports whether an ES module's top level (outside any
 // function) awaits: what makes require() of it throw
 // ERR_REQUIRE_ASYNC_MODULE.

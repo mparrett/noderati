@@ -11,6 +11,7 @@ package host
 // noderati-internal-cjs, in cjs.go.
 const moduleShim = `import { dirname, resolve as pathResolve, join as pathJoin, isAbsolute, basename } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import { inspect } from "util";
 import * as native from "noderati-internal-cjs";
 
 const kParent = new WeakMap();
@@ -25,13 +26,13 @@ function nodeError(Ctor, code, message) {
 
 function received(value) {
   if (value == null) return " Received " + value;
-  if (typeof value === "function") return " Received function " + (value.name || "<anonymous>");
+  if (typeof value === "function") return " Received function " + value.name;
   if (typeof value === "object") {
     const ctor = value.constructor;
     if (ctor && ctor.name) return " Received an instance of " + ctor.name;
     return " Received " + String(value);
   }
-  let shown = typeof value === "string" ? value : String(value);
+  let shown = typeof value === "string" ? value : typeof value === "bigint" ? value + "n" : String(value);
   if (shown.length > 28) shown = shown.slice(0, 25) + "...";
   if (typeof value === "string") shown = "'" + shown + "'";
   return " Received type " + typeof value + " (" + shown + ")";
@@ -792,22 +793,47 @@ export function syncBuiltinESMExports() {
   native.syncBuiltinESMExports();
 }
 
+let stripTypesWarned = false;
+
+// Node formats the "Received" part of ERR_INVALID_ARG_VALUE with
+// util.inspect.
+function receivedValue(value) {
+  let shown = inspect(value);
+  if (shown.length > 128) shown = shown.slice(0, 128) + "...";
+  return " Received " + shown;
+}
+
+// stripTypeScriptTypes(code[, { mode, sourceMap, sourceUrl }]): Node 26
+// only has the 'strip' mode, which cannot produce a source map.
 export function stripTypeScriptTypes(code, options = {}) {
+  if (!stripTypesWarned) {
+    stripTypesWarned = true;
+    process.emitWarning("stripTypeScriptTypes is an experimental feature and might change at any time",
+      "ExperimentalWarning");
+  }
   validateString(code, "code");
-  if (options === null || typeof options !== "object") {
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw nodeError(TypeError, "ERR_INVALID_ARG_TYPE",
       'The "options" argument must be of type object.' + received(options));
   }
-  const mode = options.mode === undefined ? "strip" : options.mode;
+  const { mode = "strip", sourceMap = false, sourceUrl = "" } = options;
   if (mode !== "strip") {
     throw nodeError(TypeError, "ERR_INVALID_ARG_VALUE",
-      "The property 'options.mode' must be one of: 'strip'. Received '" + String(mode) + "'");
+      "The property 'options.mode' must be one of: 'strip'." + receivedValue(mode));
+  }
+  if (typeof sourceUrl !== "string") {
+    throw nodeError(TypeError, "ERR_INVALID_ARG_TYPE",
+      'The "options.sourceUrl" property must be of type string.' + received(sourceUrl));
+  }
+  if (sourceMap !== false) {
+    throw nodeError(TypeError, "ERR_INVALID_ARG_VALUE",
+      "The property 'options.sourceMap' must be one of: false, undefined." + receivedValue(sourceMap));
   }
   let out = native.stripTypes(code);
   if (typeof out !== "string") {
     throw nodeError(SyntaxError, out[0], out[1]);
   }
-  if (options.sourceUrl !== undefined) out += "\n\n//# sourceURL=" + options.sourceUrl;
+  if (sourceUrl) out += "\n\n//# sourceURL=" + sourceUrl;
   return out;
 }
 
