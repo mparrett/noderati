@@ -277,6 +277,13 @@ func (s *tsStrip) parsePrimaryType() {
 					s.parseReturnType()
 					return
 				}
+			case "any", "unknown", "number", "bigint", "boolean", "string", "symbol", "void",
+				"undefined", "null", "never", "object":
+				// Keyword types take no type arguments: `a as number < b`.
+				if !tIs(s.peek(), ".") {
+					s.next()
+					return
+				}
 			case "this":
 				s.next()
 				if s.isW("is") && !s.tok.nl {
