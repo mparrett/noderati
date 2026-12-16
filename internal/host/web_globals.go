@@ -163,9 +163,12 @@ function makeStorage(file) {
       for (const k of Object.keys(data)) items.set(k, String(data[k]));
     } catch {}
   }
-  Object.defineProperty(target, kItems, { value: items });
+  // Configurable, so the proxy's ownKeys may leave them out: a proxy must
+  // report every non-configurable own key of its target.
+  Object.defineProperty(target, kItems, { value: items, configurable: true });
   Object.defineProperty(target, kPersist, {
     value: file ? () => fs.writeFileSync(file, JSON.stringify(Object.fromEntries(items))) : () => {},
+    configurable: true,
   });
   const isItem = (prop) => typeof prop === "string" && !(prop in Storage.prototype);
   return new Proxy(target, {
@@ -355,6 +358,11 @@ func installWebGlobals(p *driver.Paserati) {
 	global := p.GetVM().GlobalObject
 	for _, g := range webGlobalNames {
 		if _, exists := global.GetOwn(g.name); exists {
+			continue
+		}
+		// --no-experimental-websocket removes WebSocket and CloseEvent,
+		// as in Node.
+		if g.name == "CloseEvent" && hasExecArg("--no-experimental-websocket") {
 			continue
 		}
 		defineLazyGlobal(p, "noderati-internal:webglobals", g.name, g.getter, g.getter && g.name != "navigator")
