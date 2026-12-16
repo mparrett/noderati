@@ -609,7 +609,7 @@ func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 				if d.IsString() {
 					line += "\n" + d.ToString()
 				}
-				fmt.Fprintln(os.Stderr, line)
+				line += "\n"
 				// One hint per process, naming the flag for the first
 				// warning shown (Node's traceWarningHelperShown).
 				if !hinted {
@@ -619,9 +619,12 @@ func installEmitWarning(vmInst *vm.VM, proc *vm.PlainObject) {
 					}
 					if !hasExecArg(flag) {
 						hinted = true
-						fmt.Fprintln(os.Stderr, "(Use `node "+flag+" ...` to show where the warning was created)")
+						line += "(Use `node " + flag + " ...` to show where the warning was created)\n"
 					}
 				}
+				// Node prints through console.error, so one
+				// process.stderr.write call that a program may replace.
+				writeProcessStderr(vmInst, proc, line)
 			}
 			emitOnObject(vmInst, proc, "warning", w)
 		})
@@ -1065,4 +1068,17 @@ func setProcessExitCode(vmInst *vm.VM, v vm.Value) error {
 	}
 	processStateFor(vmInst).exitCode = v
 	return nil
+}
+
+// writeProcessStderr writes s with process.stderr.write, as Node's console
+// does, or straight to the stderr file when that is missing or throws.
+func writeProcessStderr(vmInst *vm.VM, proc *vm.PlainObject, s string) {
+	if stderr, ok := proc.Get("stderr"); ok && stderr.IsObject() {
+		if write, err := vmInst.GetProperty(stderr, "write"); err == nil && write.IsCallable() {
+			if _, err := vmInst.Call(write, stderr, []vm.Value{vm.NewString(s)}); err == nil {
+				return
+			}
+		}
+	}
+	fmt.Fprint(os.Stderr, s)
 }

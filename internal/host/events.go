@@ -6,6 +6,21 @@ const kCapture = Symbol("kCapture");
 const kRejection = Symbol.for("nodejs.rejection");
 const errorMonitor = Symbol("events.errorMonitor");
 
+// receivedOf is the " Received ..." tail of Node's ERR_INVALID_ARG_TYPE.
+function receivedOf(value) {
+  if (value == null) return " Received " + value;
+  if (typeof value === "function") return " Received function " + value.name;
+  if (typeof value === "object") {
+    const ctor = value.constructor;
+    if (ctor && ctor.name) return " Received an instance of " + ctor.name;
+    return " Received " + String(value);
+  }
+  let shown = typeof value === "string" ? value : typeof value === "bigint" ? value + "n" : String(value);
+  if (shown.length > 28) shown = shown.slice(0, 25) + "...";
+  if (typeof value === "string") shown = "'" + shown + "'";
+  return " Received type " + typeof value + " (" + shown + ")";
+}
+
 function _addListener(target, event, listener, prepend) {
   if (!target._events) target._events = Object.create(null);
   if (target._events.newListener) target.emit("newListener", event, listener.listener ? listener.listener : listener);
@@ -13,8 +28,24 @@ function _addListener(target, event, listener, prepend) {
     target._events[event] = [];
     target._eventsCount = Reflect.ownKeys(target._events).length;
   }
-  if (prepend) target._events[event].unshift(listener);
-  else target._events[event].push(listener);
+  const existing = target._events[event];
+  if (prepend) existing.unshift(listener);
+  else existing.push(listener);
+  // As Node's _addListener: warn once per event when the listener count
+  // passes the emitter's limit.
+  const m = typeof target._maxListeners === "number" ? target._maxListeners : defaultMaxListeners;
+  if (m > 0 && existing.length > m && !existing.warned) {
+    existing.warned = true;
+    const ctor = target && target.constructor;
+    const shown = Object.getPrototypeOf(target) === null ? "[Object: null prototype]" : "[" + ((ctor && ctor.name) || "Object") + "]";
+    const w = new Error("Possible EventEmitter memory leak detected. " + existing.length + " " + String(event) +
+      " listeners added to " + shown + ". MaxListeners is " + m + ". Use emitter.setMaxListeners() to increase limit");
+    w.name = "MaxListenersExceededWarning";
+    w.emitter = target;
+    w.type = event;
+    w.count = existing.length;
+    globalThis.process?.emitWarning?.(w);
+  }
   return target;
 }
 // The wrapper keeps the original as .listener so removeListener(event,
@@ -263,7 +294,23 @@ function setMaxListeners(n, ...emitters) {
 // request.js, round 74) - both real call shapes, confirmed directly.
 EventEmitter.getMaxListeners = getMaxListeners;
 EventEmitter.setMaxListeners = setMaxListeners;
-EventEmitter.defaultMaxListeners = defaultMaxListeners;
+Object.defineProperty(EventEmitter, "defaultMaxListeners", {
+  enumerable: true,
+  get() { return defaultMaxListeners; },
+  set(arg) {
+    if (typeof arg !== "number") {
+      const err = new TypeError('The "defaultMaxListeners" argument must be of type number.' + receivedOf(arg));
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (arg < 0 || Number.isNaN(arg)) {
+      const err = new RangeError('The value of "defaultMaxListeners" is out of range. It must be >= 0. Received ' + String(arg));
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    defaultMaxListeners = arg;
+  },
+});
 
 // addAbortListener was missing entirely - found while re-probing real
 // undici after paserati#302 was fixed (round 75, docs/real-node-plan.md):
