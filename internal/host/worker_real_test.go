@@ -8,14 +8,14 @@ func TestWorkerThreadsRealWorkerMatchesNode(t *testing.T) {
 	got := runScriptString(t, `import { Worker, isMainThread, threadId, SHARE_ENV, threadName, isInternalThread, setEnvironmentData } from "node:worker_threads";
 const out = [isMainThread, threadId, typeof SHARE_ENV, String(SHARE_ENV), threadName, isInternalThread];
 setEnvironmentData("k", [1, 2]);
-const w = new Worker(` + "`" + `
+const w = new Worker(`+"`"+`
   const wt = require("worker_threads");
   wt.parentPort.postMessage([wt.isMainThread, wt.threadId > 0, wt.workerData, wt.getEnvironmentData("k"), wt.threadName, process.env.ZZ, process.argv.slice(2)]);
   wt.parentPort.on("message", (m) => {
     if (m === "throw") throw new TypeError("boom");
     wt.parentPort.postMessage({ echo: m, map: new Map([[1, 2]]), date: new Date(0), u8: Buffer.from("hi") });
   });
-` + "`" + `, { eval: true, workerData: { a: [1, { b: 2 }] }, env: { ZZ: "zz" }, argv: ["x", 1], name: "nm" });
+`+"`"+`, { eval: true, workerData: { a: [1, { b: 2 }] }, env: { ZZ: "zz" }, argv: ["x", 1], name: "nm" });
 const events = [];
 const done = new Promise((resolve) => {
   w.on("online", () => events.push("online"));
@@ -66,13 +66,13 @@ const got = [];
 process.on("workerMessage", (v, src) => got.push(["workerMessage", v, src > 0]));
 const bc = new BroadcastChannel("chan");
 const bcDone = new Promise((r) => { bc.onmessage = (e) => { got.push(["main bc", e.data]); bc.close(); r(); }; });
-const w = new Worker(` + "`" + `
+const w = new Worker(`+"`"+`
   const { parentPort, threadId, postMessageToThread } = require("worker_threads");
   const bc = new BroadcastChannel("chan");
   bc.onmessage = (e) => { bc.postMessage("pong-" + e.data); bc.close(); };
   postMessageToThread(0, { from: "worker" }).then(() => parentPort.postMessage("ready"));
   setTimeout(() => Promise.reject(new RangeError("late")), 30);
-` + "`" + `, { eval: true });
+`+"`"+`, { eval: true });
 const exited = new Promise((r) => {
   w.on("message", (m) => { got.push(["msg", m]); bc.postMessage("ping"); });
   w.on("error", (e) => got.push(["error", e.constructor.name, e.message]));
