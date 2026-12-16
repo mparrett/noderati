@@ -491,6 +491,17 @@ Each is a one-line repro; noderati works around most of them.
 - `WaitForExternalOp` can lose a wakeup from a host goroutine and leave
   the loop parked with work queued (paserati#746; noderati waits through
   `WaitForIdleProgress` instead).
+- Importing a native (`DeclareModule`) module copies all its exports,
+  `default` included, into the global scope under bare names
+  (paserati#747): `typeof fchown` was "function" and Node's test/common
+  leaked-globals check failed every test once `exit` fired. noderati
+  clears those slots (internal/host/native_export_globals.go) and runs an
+  ES module entry through the module loader, since a session module's
+  top-level declarations are global too.
+- `error.stack`'s header is fixed when the error is constructed, so a
+  subclass that sets `this.name` in its constructor prints the base name;
+  V8 formats it lazily (paserati#750, from paserati db3ccac4;
+  `TestInspectMatchesNode/ErrorHeader` fails until it is fixed).
 - `Error.captureStackTrace`/`error.stack` lack the `Name: message` first
   line; `return f()` drops the caller's frame.
 - `for (const {0:k,1:v} of new Map([[1,2]]))` binds `k=false`.
