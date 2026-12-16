@@ -63,15 +63,32 @@ func (s *tsStrip) parseReturnType() {
 	s.parseType()
 }
 
+// isLT: the token opens a type list (possibly glued to a generic
+// function type's `<`).
+func (s *tsStrip) isLT() bool {
+	return s.is("<") || s.is("<<")
+}
+
+// splitLT turns a `<<` or `<=` token into a lone `<`, as a type list
+// opening may be followed by a generic function type.
+func (s *tsStrip) splitLT() {
+	if s.tok.kind == tkPunct && len(s.tok.val) > 1 && s.tok.val[0] == '<' {
+		t := s.tok
+		t.val, t.end = "<", t.start+1
+		s.replaceTok(t)
+	}
+}
+
 func (s *tsStrip) parseType() {
 	noCond := s.noCond
 	s.noCond = false
 	defer func() { s.noCond = noCond }()
+	s.splitLT()
 	if s.parseFunctionTypeMaybe() {
 		return
 	}
 	s.parseUnionType()
-	if !noCond && s.isW("extends") && !s.tok.nl {
+	if s.isW("extends") && !s.tok.nl {
 		s.next()
 		s.noCond = true
 		s.parseTypeInner()
@@ -128,18 +145,26 @@ func (s *tsStrip) parseFunctionTypeMaybe() bool {
 }
 
 func (s *tsStrip) parseUnionType() {
-	s.eat("|")
-	s.parseIntersectionType()
+	lead := s.eat("|")
+	s.parseIntersectionType(lead)
 	for s.eat("|") {
-		s.parseIntersectionType()
+		s.parseIntersectionType(true)
 	}
 }
 
-func (s *tsStrip) parseIntersectionType() {
-	s.eat("&")
-	s.parseTypeOperator()
-	for s.eat("&") {
+// parseIntersectionType parses `A & B`; after a `|` or `&` an operand may
+// be an unparenthesized function type, which swc accepts.
+func (s *tsStrip) parseIntersectionType(afterOp bool) {
+	if s.eat("&") {
+		afterOp = true
+	}
+	if !(afterOp && s.parseFunctionTypeMaybe()) {
 		s.parseTypeOperator()
+	}
+	for s.eat("&") {
+		if !s.parseFunctionTypeMaybe() {
+			s.parseTypeOperator()
+		}
 	}
 }
 
@@ -240,13 +265,18 @@ func (s *tsStrip) parsePrimaryType() {
 					return
 				}
 				s.parseEntityName()
-				if s.is("<") && !s.tok.nl {
+				if s.isLT() && !s.tok.nl {
 					s.parseTypeArgs()
 				}
 				return
 			case "import":
 				s.parseImportType()
 				return
+			case "asserts":
+				if p := s.peek(); p.kind == tkIdent && !p.nl {
+					s.parseReturnType()
+					return
+				}
 			case "this":
 				s.next()
 				if s.isW("is") && !s.tok.nl {
@@ -276,7 +306,7 @@ func (s *tsStrip) parseEntityName() {
 // parseTypeRef parses `A.B.C<T, U>`.
 func (s *tsStrip) parseTypeRef() {
 	s.parseEntityName()
-	if s.is("<") && !s.tok.nl {
+	if s.isLT() && !s.tok.nl {
 		s.parseTypeArgs()
 	}
 }
@@ -293,12 +323,13 @@ func (s *tsStrip) parseImportType() {
 	for s.eat(".") {
 		s.expectIdent()
 	}
-	if s.is("<") && !s.tok.nl {
+	if s.isLT() && !s.tok.nl {
 		s.parseTypeArgs()
 	}
 }
 
 func (s *tsStrip) parseTypeArgs() {
+	s.splitLT()
 	s.expect("<")
 	for {
 		s.parseType()

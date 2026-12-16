@@ -65,10 +65,10 @@ func (s *tsStrip) parseConditional() tsExpr {
 		return e
 	}
 	s.next()
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, true
 	s.parseAssign()
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 	s.expect(":")
 	s.parseAssign()
 	return s.expr(lo)
@@ -153,7 +153,7 @@ func (s *tsStrip) parseUnary() tsExpr {
 			e.kind = ekUnary
 			return e
 		case "await":
-			if s.inAsync {
+			if p := s.peek(); s.inAsync && tsStartsExpr(p) && !tIs(p, ")") && !tIs(p, "]") && !tIs(p, "}") {
 				s.next()
 				s.parseUnary()
 				e := s.expr(lo)
@@ -264,7 +264,7 @@ func (s *tsStrip) parseSuffixes(e tsExpr, allowCall bool) tsExpr {
 			s.parseTemplate()
 		case s.is("(") && allowCall:
 			s.parseArgs()
-		case s.is("<"):
+		case s.is("<") || s.is("<<"):
 			taLo := s.tok.start
 			var taEnd int
 			ok := s.try(func() {
@@ -309,16 +309,16 @@ func (s *tsStrip) canFollowTypeArgs() bool {
 }
 
 func (s *tsStrip) parseExpressionIn() {
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	s.parseExpression()
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 }
 
 func (s *tsStrip) parseArgs() {
 	s.expect("(")
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	for !s.is(")") {
 		s.eat("...")
 		s.parseAssign()
@@ -327,7 +327,7 @@ func (s *tsStrip) parseArgs() {
 		}
 	}
 	s.expect(")")
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 }
 
 func (s *tsStrip) parseTemplate() {
@@ -384,15 +384,15 @@ func (s *tsStrip) parsePrimary() tsExpr {
 		switch t.val {
 		case "(":
 			s.next()
-			noIn := s.noIn
-			s.noIn = false
+			noIn, nar := s.noIn, s.noArrowRet
+			s.noIn, s.noArrowRet = false, false
 			s.parseExpression()
-			s.noIn = noIn
+			s.noIn, s.noArrowRet = noIn, nar
 			s.expect(")")
 		case "[":
 			s.next()
-			noIn := s.noIn
-			s.noIn = false
+			noIn, nar := s.noIn, s.noArrowRet
+			s.noIn, s.noArrowRet = false, false
 			for !s.is("]") {
 				if s.eat(",") {
 					continue
@@ -404,7 +404,7 @@ func (s *tsStrip) parsePrimary() tsExpr {
 				}
 			}
 			s.expect("]")
-			s.noIn = noIn
+			s.noIn, s.noArrowRet = noIn, nar
 		case "{":
 			s.parseObjectLiteral()
 		case "/", "/=":
@@ -424,8 +424,8 @@ func (s *tsStrip) parsePrimary() tsExpr {
 
 func (s *tsStrip) parseObjectLiteral() {
 	s.expect("{")
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	for !s.is("}") {
 		if s.eat("...") {
 			s.parseAssign()
@@ -437,7 +437,7 @@ func (s *tsStrip) parseObjectLiteral() {
 		}
 	}
 	s.expect("}")
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 }
 
 func (s *tsStrip) parseObjectMember() {
@@ -512,7 +512,7 @@ func (s *tsStrip) maybeArrow() (tsExpr, bool) {
 	lo := s.tok.start
 	t := s.tok
 	switch {
-	case tsIsBindingIdent(t) && !tIsW(t, "async"):
+	case tsIsBindingIdent(t) && (!tIsW(t, "async") || tIs(s.peek(), "=>")):
 		if p := s.peek(); tIs(p, "=>") && !p.nl {
 			s.next()
 			return s.arrowBody(lo, false, -1, -1, -1, -1, -1), true
@@ -568,6 +568,13 @@ func (s *tsStrip) parenMaybeArrow() bool {
 
 func (s *tsStrip) tryParenArrow(lo int, async bool) (tsExpr, bool) {
 	tpLo, tpHi, lparen, rparen, retLo, retHi := -1, -1, -1, -1, -1, -1
+	// Like TypeScript, remember where an arrow head failed to parse so
+	// nested parentheses don't retry it exponentially often.
+	if s.notArrow[s.tok.start] {
+		return tsExpr{}, false
+	}
+	at := s.tok.start
+	whole := s.save()
 	ok := s.try(func() {
 		if s.is("<") {
 			tpLo = s.tok.start
@@ -587,10 +594,21 @@ func (s *tsStrip) tryParenArrow(lo int, async bool) (tsExpr, bool) {
 		}
 	})
 	if !ok {
+		if s.notArrow == nil {
+			s.notArrow = map[int]bool{}
+		}
+		s.notArrow[at] = true
 		return tsExpr{}, false
 	}
 	arrowLo := s.tok.start
+	noRet := s.noArrowRet
 	e := s.arrowBody(lo, async, tpLo, tpHi, lparen, retLo, retHi)
+	if noRet && retLo >= 0 && !s.is(":") {
+		// TypeScript: in `x ? (a): b => c`, `(a)` is not an arrow with
+		// a return type unless another `:` follows the arrow.
+		s.restore(whole)
+		return tsExpr{}, false
+	}
 	if tpLo >= 0 {
 		s.blank(tpLo, tpHi)
 		if async && tsHasNL(s.src[tpLo:tpHi]) {

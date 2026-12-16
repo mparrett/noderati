@@ -31,6 +31,8 @@ const (
 // stripTypeScriptTypes is module.stripTypeScriptTypes's strip-only mode.
 // Returns the stripped source, or a Node error code and message.
 func stripTypeScriptTypes(source string) (string, string, string) {
+	// swc reads the source without its byte order mark.
+	source = strings.TrimPrefix(source, "\uFEFF")
 	s := &tsStrip{src: source, inAsync: true, modOK: true}
 	if msg, ok := s.run(); !ok {
 		return "", tsErrInvalid, msg
@@ -75,23 +77,27 @@ type tsStrip struct {
 	modErrs []string
 
 	inAsync, inGen, noIn, noCond bool
+	noArrowRet                   bool // in `a ? HERE : b`: see tryParenArrow
 	modOK                        bool // `module Foo {}` is checked here
+	notArrow                     map[int]bool
+	errPos                       int
 }
 
 type tsState struct {
-	tok                          tsToken
-	prevEnd, ntoks, nops         int
-	inAsync, inGen, noIn, noCond bool
+	tok                                      tsToken
+	prevEnd, ntoks, nops                     int
+	inAsync, inGen, noIn, noCond, noArrowRet bool
 }
 
 func (s *tsStrip) save() tsState {
-	return tsState{s.tok, s.prevEnd, len(s.toks), len(s.ops), s.inAsync, s.inGen, s.noIn, s.noCond}
+	return tsState{s.tok, s.prevEnd, len(s.toks), len(s.ops), s.inAsync, s.inGen, s.noIn, s.noCond, s.noArrowRet}
 }
 
 func (s *tsStrip) restore(st tsState) {
 	s.tok, s.prevEnd = st.tok, st.prevEnd
 	s.toks, s.ops = s.toks[:st.ntoks], s.ops[:st.nops]
-	s.inAsync, s.inGen, s.noIn, s.noCond = st.inAsync, st.inGen, st.noIn, st.noCond
+	s.toks[st.ntoks-1] = st.tok // undo any re-scan of the current token
+	s.inAsync, s.inGen, s.noIn, s.noCond, s.noArrowRet = st.inAsync, st.inGen, st.noIn, st.noCond, st.noArrowRet
 }
 
 // try runs f speculatively: on a syntax error everything it did is
@@ -119,6 +125,7 @@ func (s *tsStrip) run() (msg string, ok bool) {
 				panic(r)
 			}
 			msg, ok = e.msg, false
+			s.errPos = e.pos
 		}
 	}()
 	s.tok = s.lexAt(0)
@@ -300,7 +307,7 @@ func (s *tsStrip) eatW(w string) bool {
 	return false
 }
 
-func (s *tsStrip) fail(msg string) { panic(&tsSyntaxErr{msg}) }
+func (s *tsStrip) fail(msg string) { panic(&tsSyntaxErr{msg, s.tok.start}) }
 
 func (s *tsStrip) unexpected() {
 	if s.tok.kind == tkEOF {

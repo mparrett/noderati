@@ -178,10 +178,10 @@ func (s *tsStrip) parseBlock() {
 
 func (s *tsStrip) parseParenExpr() {
 	s.expect("(")
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	s.parseExpression()
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 	s.expect(")")
 }
 
@@ -205,8 +205,12 @@ func (s *tsStrip) parseFor() {
 	}
 	s.noIn = false
 	if forInOf {
-		s.next()
-		s.parseAssign()
+		if s.eatW("in") {
+			s.parseExpression()
+		} else {
+			s.next()
+			s.parseAssign()
+		}
 	} else {
 		s.expect(";")
 		if !s.is(";") {
@@ -279,6 +283,10 @@ func (s *tsStrip) parseDeclaration(check bool) (tsDeclRes, bool) {
 			s.next()
 			s.eatW("default")
 		}
+		if !s.isW("class") && !s.isW("abstract") {
+			// swc lets decorators precede other declarations.
+			return s.parseDeclaration(check)
+		}
 		s.parseClassDecl()
 		return tsDeclRes{}, true
 	}
@@ -336,7 +344,7 @@ func (s *tsStrip) parseDeclaration(check bool) (tsDeclRes, bool) {
 			return tsDeclRes{}, true
 		}
 	case "namespace":
-		if sameLineIdent {
+		if p.kind == tkIdent {
 			return s.parseModule(false, check), true
 		}
 	case "module":
@@ -348,7 +356,9 @@ func (s *tsStrip) parseDeclaration(check bool) (tsDeclRes, bool) {
 			return s.parseModule(false, check), true
 		}
 	case "declare":
-		if p.nl || p.kind != tkIdent {
+		// swc accepts a line break after `declare`, except before `module`
+		// (`declare\nmodule\n"x"` are three expression statements).
+		if p.kind != tkIdent || p.nl && p.val == "module" {
 			break
 		}
 		switch p.val {
@@ -360,6 +370,12 @@ func (s *tsStrip) parseDeclaration(check bool) (tsDeclRes, bool) {
 			switch p.val {
 			case "namespace", "module", "global":
 				d = s.parseModule(true, check)
+			case "type":
+				s.parseTypeAlias()
+				d.uninst = true
+			case "interface":
+				s.parseInterface()
+				d.uninst = true
 			default:
 				var ok bool
 				if d, ok = s.parseDeclaration(false); !ok {
@@ -475,6 +491,12 @@ func (s *tsStrip) parseImport(lo, mark int) bool {
 		s.consumeSemi()
 		return false
 	}
+	if s.isW("source") || s.isW("defer") {
+		p := s.peek()
+		if tIs(p, "*") || p.kind == tkIdent && !(tIsW(p, "from") && s.peek2().kind == tkString) {
+			s.next()
+		}
+	}
 	typeOnly := false
 	if s.isW("type") {
 		p := s.peek()
@@ -547,7 +569,7 @@ func (s *tsStrip) parseImportAttributes() {
 		for !s.is("}") {
 			s.parsePropertyName()
 			s.expect(":")
-			s.next()
+			s.parseAssign()
 			if !s.eat(",") {
 				break
 			}
@@ -753,10 +775,10 @@ func (s *tsStrip) prevTokIs(w string) bool {
 }
 
 func (s *tsStrip) parseFunctionBody() {
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	s.parseBlock()
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 }
 
 // parseParams parses a parenthesized parameter list. A leading `this`
@@ -764,8 +786,8 @@ func (s *tsStrip) parseFunctionBody() {
 // properties (ctor) are reported.
 func (s *tsStrip) parseParams(allowThis, ctor bool) {
 	s.expect("(")
-	noIn := s.noIn
-	s.noIn = false
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
 	first := true
 	for !s.is(")") {
 		plo := s.tok.start
@@ -818,10 +840,13 @@ func (s *tsStrip) parseParams(allowThis, ctor bool) {
 		}
 	}
 	s.expect(")")
-	s.noIn = noIn
+	s.noIn, s.noArrowRet = noIn, nar
 }
 
 func (s *tsStrip) parseBindingTarget() {
+	noIn, nar := s.noIn, s.noArrowRet
+	s.noIn, s.noArrowRet = false, false
+	defer func() { s.noIn, s.noArrowRet = noIn, nar }()
 	switch {
 	case s.is("["):
 		s.next()
@@ -873,22 +898,32 @@ func (s *tsStrip) parseDecorators() {
 	for s.eat("@") {
 		if s.is("(") {
 			s.parseParenExpr()
-		} else {
-			s.expectIdent()
-			for s.eat(".") {
+			continue
+		}
+		s.expectIdent()
+		for {
+			switch {
+			case s.eat("."):
 				if s.tok.kind != tkIdent && s.tok.kind != tkPrivate {
 					s.unexpected()
 				}
 				s.next()
+				continue
+			case s.is("!") && !s.tok.nl:
+				s.blank(s.tok.start, s.tok.end)
+				s.next()
+				continue
+			case s.is("<"):
+				taLo := s.tok.start
+				if s.try(func() { s.parseTypeArgs() }) {
+					s.blank(taLo, s.prevEnd)
+					continue
+				}
+			case s.is("("):
+				s.parseArgs()
+				continue
 			}
-			if s.is("<") {
-				lo := s.tok.start
-				s.parseTypeArgs()
-				s.blank(lo, s.prevEnd)
-			}
-		}
-		if s.is("(") {
-			s.parseArgs()
+			break
 		}
 	}
 }
@@ -975,7 +1010,7 @@ func (s *tsStrip) parseClassMember() {
 			break
 		}
 		p := s.peek()
-		if !tsCanFollowModifier(p) || w != "static" && p.nl {
+		if !tsCanFollowModifier(p) || p.nl {
 			break
 		}
 		switch w {
@@ -1111,7 +1146,6 @@ func (s *tsStrip) parseClassMember() {
 	hasValue := false
 	if s.eat("=") {
 		hasValue = true
-		s.inAsync, s.inGen = false, false
 		s.parseAssign()
 	}
 	s.classMemberEnd()

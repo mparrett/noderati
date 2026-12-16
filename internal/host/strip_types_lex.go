@@ -35,7 +35,10 @@ type tsToken struct {
 	esc        bool // identifier spelled with escapes (never a keyword)
 }
 
-type tsSyntaxErr struct{ msg string }
+type tsSyntaxErr struct {
+	msg string
+	pos int
+}
 
 // tsPuncts lists punctuators longest first. `>` is always scanned alone;
 // the expression parser glues `>>`, `>=`, `>>>=` and friends back
@@ -54,7 +57,7 @@ func tsIsLineTerm(r rune) bool {
 
 func tsIsSpace(r rune) bool {
 	switch r {
-	case ' ', '\t', '\v', '\f', 0xA0, 0xFEFF:
+	case ' ', '\t', '\v', '\f', 0xA0, 0xFEFF, 0x85:
 		return true
 	}
 	return r > 0x7f && unicode.Is(unicode.Zs, r)
@@ -76,7 +79,7 @@ func tsIsIDPart(r rune) bool {
 }
 
 func (s *tsStrip) lexFail(msg string) {
-	panic(&tsSyntaxErr{msg})
+	panic(&tsSyntaxErr{msg, -1})
 }
 
 // skipTrivia skips whitespace and comments from pos, reporting whether a
