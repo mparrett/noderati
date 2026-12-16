@@ -98,3 +98,20 @@ JSON.stringify(out)
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+// A worker's process.env values are primitive strings, also when the
+// parent is an ES module (they used to arrive as String objects there,
+// which path.resolve rightly rejects).
+func TestWorkerEnvValuesArePrimitiveStrings(t *testing.T) {
+	got := runScriptString(t, `
+import { Worker } from "node:worker_threads";
+const w = new Worker("require('worker_threads').parentPort.postMessage([typeof process.env.HOME, typeof process.env.ZZ, require('path').join(process.env.ZZ, 'x')])", { eval: true, env: { HOME: "/h", ZZ: "zz" } });
+let m;
+w.on("message", (v) => { m = v; });
+await new Promise((r) => w.on("exit", r));
+JSON.stringify(m)
+`)
+	if want := `["string","string","zz/x"]`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}

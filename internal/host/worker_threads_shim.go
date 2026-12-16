@@ -148,7 +148,10 @@ class Worker extends EventEmitter {
     if (env === undefined || env === SHARE_ENV) env = process.env;
     if (env === null || typeof env !== "object") throw invalidArgType("options.env", "of type object", env);
     const envCopy = {};
-    for (const k of Object.keys(env)) envCopy[k] = String(env[k]);
+    // Template coercion, not String(): under an ES module entry String()
+    // here has been seen to yield String objects (cause not yet isolated
+    // in paserati), and env values must be primitive strings.
+    for (const k of Object.keys(env)) envCopy[k] = ` + "`${env[k]}`" + `;
     const argv = Array.isArray(options.argv) ? options.argv.map(String) : [];
     const execArgv = Array.isArray(options.execArgv) ? options.execArgv.map(String) : process.execArgv.slice();
     const resourceLimits = Object.assign({ maxYoungGenerationSizeMb: 48, maxOldGenerationSizeMb: 2048, codeRangeSizeMb: 0, stackSizeMb: 4 }, options.resourceLimits || {});
@@ -293,7 +296,7 @@ function initChild() {
   });
   const env = decode(self.env);
   for (const k of Object.keys(process.env)) delete process.env[k];
-  Object.assign(process.env, env);
+  for (const k of Object.keys(env)) process.env[k] = ` + "`${env[k]}`" + `;
   return {
     parentPort: port,
     workerData: decode(self.workerData),
