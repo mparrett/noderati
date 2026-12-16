@@ -488,6 +488,9 @@ Each is a one-line repro; noderati works around most of them.
 - A subclass reports the parent's `name` and `length` once
   `Object.defineProperty` was used on the parent at all (paserati#742;
   every `class X extends EventEmitter` is named "EventEmitter").
+- `WaitForExternalOp` can lose a wakeup from a host goroutine and leave
+  the loop parked with work queued (paserati#746; noderati waits through
+  `WaitForIdleProgress` instead).
 - `Error.captureStackTrace`/`error.stack` lack the `Name: message` first
   line; `return f()` drops the caller's frame.
 - `for (const {0:k,1:v} of new Map([[1,2]]))` binds `k=false`.
