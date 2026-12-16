@@ -60,3 +60,23 @@ const i = require("inspector"); globalThis.__insp = JSON.stringify([i.url(), Obj
 		t.Errorf("inspector got %s, want %s", insp.ToString(), w)
 	}
 }
+
+// Loading node:domain gives every emitter a non-enumerable domain slot,
+// set to the active domain for emitters created inside one (as Node's
+// lib/domain.js patches EventEmitter.init). Expected output from Node v26.
+func TestDomainPatchesEmitterInit(t *testing.T) {
+	got, _ := runCJSFiles(t, map[string]string{"main.cjs": `const EE = require("events"); const { Readable } = require("stream");
+const before = "domain" in new EE();
+const domain = require("domain");
+const e = new EE(); const r = new Readable({ read() {} });
+const d = domain.create(); let inD;
+d.run(() => { inD = new EE(); });
+const out = [before, "domain" in e, e.domain, "domain" in r, inD.domain === d, Object.keys(e).includes("domain")];
+d.on("error", (er) => { out.push("caught", er.message, er.domainEmitter === inD); module.exports.v = JSON.stringify(out); });
+inD.emit("error", new Error("boom"));
+module.exports = module.exports.v;
+`}, "main.cjs")
+	if want := `[false,true,null,true,true,false,"caught","boom",true]`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

@@ -418,6 +418,14 @@ EventEmitter.prototype.emit = function emit(type, ...args) {
   return originalEmit.call(this, type, ...args);
 };
 EventEmitter.usingDomains = true;
+// As in Node's lib/domain.js: every emitter gets a domain slot, set to
+// the active domain when it is created inside one.
+const eventInit = EventEmitter.init;
+EventEmitter.init = function init(opts) {
+  Object.defineProperty(this, "domain", { configurable: true, enumerable: false, value: null, writable: true });
+  if (domainModule.active && !(this instanceof Domain)) this.domain = domainModule.active;
+  return eventInit.call(this, opts);
+};
 
 export default domainModule;
 Object.defineProperty(domainModule, "active", {
