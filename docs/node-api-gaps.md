@@ -451,8 +451,8 @@ over the module misses them (paserati#741).
   number); Node coerces to strings. Fixing it needs an exotic object, and
   Go code reads `process.env` as a plain object.
 - gzip/deflate output is valid but not byte-identical to Node's (Go's
-  `compress/flate` instead of zlib); a zlib-faithful deflate port is in
-  progress on its own branch.
+  `compress/flate` instead of zlib); fixed by the zlib-faithful deflate
+  port in nooga/noderati#9.
 - `module.stripTypeScriptTypes` was a stub that always threw; see the PR
   for whether the real implementation landed.
 - Loading `node:stream` costs ~40-60 ms (was ~9 ms); `util.inspect` ~10 ms
