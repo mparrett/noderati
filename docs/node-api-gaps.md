@@ -453,8 +453,11 @@ over the module misses them (paserati#741).
 - gzip/deflate output is valid but not byte-identical to Node's (Go's
   `compress/flate` instead of zlib); fixed by the zlib-faithful deflate
   port in nooga/noderati#9.
-- `module.stripTypeScriptTypes` was a stub that always threw; see the PR
-  for whether the real implementation landed.
+- `module.stripTypeScriptTypes` (strip mode) is a pure-Go TypeScript
+  skimmer that reproduces Node 26's amaro/swc output byte for byte (334
+  Node-captured cases, 10998/11017 TypeScript corpus files). Syntax-error
+  messages differ from swc's (the code matches), and some invalid code
+  swc tolerates is rejected.
 - Loading `node:stream` costs ~40-60 ms (was ~9 ms); `util.inspect` ~10 ms
   on first use.
 - Web Crypto lacks ML-DSA, ML-KEM, ChaCha20-Poly1305, Ed448/X448, AES-OCB,
