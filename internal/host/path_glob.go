@@ -4,62 +4,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-
-	"github.com/nooga/paserati/pkg/driver"
-	"github.com/nooga/paserati/pkg/vm"
 )
 
 // installPathExtras wires the path modules together the way Node's are
 // (path.posix === require("path/posix"), path.posix.win32 ===
 // path.win32, ...) and adds path.matchesGlob to all three.
-func installPathExtras(p *driver.Paserati) {
-	vmInst := p.GetVM()
-	defaults := map[string]*vm.PlainObject{}
-	records := map[string]map[string]vm.Value{}
-	for _, name := range []string{"path", "path/posix", "path/win32"} {
-		rec, err := p.LoadModule(name, ".")
-		if err != nil {
-			return
-		}
-		exports := rec.GetExportValues()
-		def, ok := exports["default"]
-		if !ok || def.AsPlainObject() == nil {
-			return
-		}
-		defaults[name] = def.AsPlainObject()
-		records[name] = exports
-	}
-	posix := vm.NewValueFromPlainObject(defaults["path/posix"])
-	win32 := vm.NewValueFromPlainObject(defaults["path/win32"])
-	set := func(module, key string, v vm.Value) {
-		defaults[module].SetOwn(key, v)
-		records[module][key] = v
-	}
-	for _, module := range []string{"path", "path/posix", "path/win32"} {
-		set(module, "posix", posix)
-		set(module, "win32", win32)
-	}
-	glob := func(win bool) vm.Value {
-		name := "matchesGlob"
-		return vm.NewNativeFunction(2, false, name, func(args []vm.Value) (vm.Value, error) {
-			pathArg, patternArg := argAt(args, 0), argAt(args, 1)
-			if !pathArg.IsString() {
-				return vm.Undefined, newNodeTypeError(vmInst, "ERR_INVALID_ARG_TYPE",
-					`The "path" argument must be of type string.`+receivedSuffix(vmInst, pathArg))
-			}
-			if !patternArg.IsString() {
-				return vm.Undefined, newNodeTypeError(vmInst, "ERR_INVALID_ARG_TYPE",
-					`The "pattern" argument must be of type string.`+receivedSuffix(vmInst, patternArg))
-			}
-			return vm.BooleanValue(matchesGlob(pathArg.ToString(), patternArg.ToString(), win)), nil
-		})
-	}
-	posixGlob, win32Glob := glob(false), glob(true)
-	set("path/posix", "matchesGlob", posixGlob)
-	set("path/win32", "matchesGlob", win32Glob)
-	set("path", "matchesGlob", posixGlob)
-}
-
 // matchesGlob is path.matchesGlob: minimatch semantics as Node configures
 // them (no negation, no comments, dotfiles only matched explicitly, `**`
 // never entering dot directories; on win32 a backslash separates path
