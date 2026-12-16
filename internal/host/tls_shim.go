@@ -728,6 +728,7 @@ for (const k of Object.keys(tlsDefaults)) {
 }
 Object.defineProperty(tlsModule, "rootCertificates", { enumerable: true, configurable: true, get: getRootCertificates });
 globalThis.__noderatiTLSInternals = { TLSSocket, createSecureContext, checkServerIdentity };
+Object.defineProperty(globalThis, "__noderatiTLSInternals", { enumerable: false });
 
 export {
   CLIENT_RENEG_LIMIT, CLIENT_RENEG_WINDOW, SecureContext, Server, TLSSocket, checkServerIdentity, connect,

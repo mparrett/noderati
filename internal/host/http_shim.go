@@ -708,6 +708,7 @@ Object.defineProperty(ClientRequest, "name", { value: "ClientRequest", configura
 Object.defineProperty(Server, "name", { value: "Server", configurable: true });
 
 globalThis.__noderatiHTTPInternals = { ClientRequest, Agent, Server, urlToHttpOptions };
+Object.defineProperty(globalThis, "__noderatiHTTPInternals", { enumerable: false });
 
 export {
   Agent, ClientRequest, IncomingMessage, METHODS, OutgoingMessage, STATUS_CODES, Server, ServerResponse,
