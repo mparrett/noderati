@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/nooga/paserati/pkg/driver"
@@ -47,6 +48,39 @@ type ipcChannel struct {
 	explicit  bool // ref()/unref() was called: listener counting no longer applies
 	isChild   bool
 	pending   []byte
+	// inflight counts writes queued to or being written by the writer
+	// goroutine; while it is zero send() may write directly.
+	inflight atomic.Int32
+}
+
+// tryWrite is libuv's uv_try_write: one non-blocking write attempt on the
+// socket, never waiting. It returns how many bytes went out; EAGAIN is
+// not an error (0 bytes written).
+func (c *ipcChannel) tryWrite(data []byte) (int, error) {
+	rc, err := c.file.SyscallConn()
+	if err != nil {
+		return 0, nil
+	}
+	var n int
+	var werr error
+	if err := rc.Write(func(fd uintptr) bool {
+		for {
+			n, werr = syscall.Write(int(fd), data)
+			if werr != syscall.EINTR {
+				break
+			}
+		}
+		return true
+	}); err != nil {
+		return 0, err
+	}
+	if werr == syscall.EAGAIN || werr == syscall.EWOULDBLOCK {
+		return 0, nil
+	}
+	if n < 0 {
+		n = 0
+	}
+	return n, werr
 }
 
 func (c *ipcChannel) jsonCall(method string, arg vm.Value) (vm.Value, error) {
@@ -106,9 +140,11 @@ func (c *ipcChannel) startWriter() {
 		rt := c.vmInst.GetAsyncRuntime()
 		for w := range c.writes {
 			_, err := c.file.Write(w.data)
+			c.inflight.Add(-1)
 			if w.done != nil {
+				// The write request's oncomplete is an I/O callback.
 				done, werr := w.done, err
-				rt.ScheduleNextTick(func() { done(werr) })
+				rt.ScheduleMacrotask(func() { done(werr) })
 			}
 			// Balances send()'s BeginExternalOp: like a libuv write
 			// request, a message in flight keeps the loop alive.
@@ -133,10 +169,13 @@ func (c *ipcChannel) startReader() {
 			n, err := c.file.Read(buf)
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
-				rt.ScheduleNextTick(func() { c.onData(chunk) })
+				// Delivered from the I/O phase, as libuv's read callback
+				// is: never ahead of nextTicks and promise jobs queued
+				// by the code that is running now.
+				rt.ScheduleMacrotask(func() { c.onData(chunk) })
 			}
 			if err != nil {
-				rt.ScheduleNextTick(c.onEOF)
+				rt.ScheduleMacrotask(c.onEOF)
 				return
 			}
 		}
@@ -287,6 +326,32 @@ func setupIPCChannel(vmInst *vm.VM, target *vm.PlainObject, file *os.File, fd in
 				}
 			}
 		}
+		// Like Node's ChildProcess._send: write synchronously when nothing
+		// is queued; a write that completes there calls back on the next
+		// tick, before any message that arrives later, and only the part
+		// that would block goes to the async writer.
+		if c.inflight.Load() == 0 {
+			n, werr := c.tryWrite(data)
+			if werr != nil {
+				errVal := newErrnoError(vmInst, werr, "write")
+				rt := vmInst.GetAsyncRuntime()
+				if cb.IsCallable() {
+					rt.ScheduleNextTick(func() { _, _ = vmInst.Call(cb, vm.Undefined, []vm.Value{errVal}) })
+				} else {
+					rt.ScheduleNextTick(func() { emitOnObject(vmInst, target, "error", errVal) })
+				}
+				return vm.True, nil
+			}
+			if n == len(data) {
+				if w.done != nil {
+					done := w.done
+					vmInst.GetAsyncRuntime().ScheduleNextTick(func() { done(nil) })
+				}
+				return vm.True, nil
+			}
+			w.data = data[n:]
+		}
+		c.inflight.Add(1)
 		vmInst.GetAsyncRuntime().BeginExternalOp()
 		c.writes <- w
 		return vm.True, nil
@@ -397,4 +462,17 @@ func forkChild(vmInst *vm.VM, execPath string, argv []string, optsVal vm.Value) 
 		c.shutdown()
 	}
 	return vm.NewValueFromPlainObject(child), nil
+}
+
+// newErrnoError is Node's ErrnoException(err, syscall): "write EPIPE"
+// with errno, code and syscall.
+func newErrnoError(vmInst *vm.VM, err error, syscallName string) vm.Value {
+	info := netErrInfo(err, syscallName)
+	errVal := newJSError(vmInst, syscallName+" "+info.code)
+	if obj := errVal.AsPlainObject(); obj != nil {
+		obj.SetOwn("errno", vm.NumberValue(float64(info.errno)))
+		obj.SetOwn("code", vm.NewString(info.code))
+		obj.SetOwn("syscall", vm.NewString(syscallName))
+	}
+	return errVal
 }
