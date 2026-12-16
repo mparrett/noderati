@@ -77,6 +77,11 @@ func installChildProcessNatives(p *driver.Paserati) {
 		if len(args) > 2 {
 			opts = args[2]
 		}
+		// A fourth argument is the ChildProcess to spawn into.
+		if t := argAt(args, 3); t.Type() == vm.TypeObject {
+			child, _ := spawnProcessWith(vmInst, command, cmdArgs, opts, spawnExtras{target: t.AsPlainObject()})
+			return vm.NewValueFromPlainObject(child), nil
+		}
 		return spawnProcess(vmInst, command, cmdArgs, opts), nil
 	}))
 }
@@ -217,6 +222,9 @@ func arrayValues(arr *vm.ArrayObject) []vm.Value {
 type spawnExtras struct {
 	extraFiles []*os.File
 	extraEnv   []string
+	// target, when set, becomes the child object (a ChildProcess whose
+	// spawn() was called) instead of a fresh emitter.
+	target *vm.PlainObject
 }
 
 func spawnProcess(vmInst *vm.VM, command string, args []string, optsVal vm.Value) vm.Value {
@@ -248,7 +256,12 @@ func spawnProcessWith(vmInst *vm.VM, command string, args []string, optsVal vm.V
 		setDetached(cmd)
 	}
 
-	child := newEventEmitterObject(vmInst)
+	var child *vm.PlainObject
+	if extras.target != nil {
+		child = installEventEmitterOn(vmInst, extras.target)
+	} else {
+		child = newEventEmitterObject(vmInst)
+	}
 	var stdinPipe io.WriteCloser
 	var pumps []struct {
 		r      io.ReadCloser
@@ -338,6 +351,15 @@ func spawnProcessWith(vmInst *vm.VM, command string, args []string, optsVal vm.V
 	child.SetOwn("exitCode", vm.Null)
 	child.SetOwn("signalCode", vm.Null)
 	child.SetOwn("spawnfile", vm.NewString(command))
+	spawnargs := vm.NewArray()
+	spawnargs.AsArray().Append(vm.NewString(command))
+	for _, a := range args {
+		spawnargs.AsArray().Append(vm.NewString(a))
+	}
+	child.SetOwn("spawnargs", spawnargs)
+	if _, ok := child.GetOwn("connected"); !ok {
+		child.SetOwn("connected", vm.False)
+	}
 
 	// kill([signal]) sends a real signal (SIGTERM by default, like Node)
 	// rather than always SIGKILL, and reports whether it was delivered.

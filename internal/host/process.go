@@ -1,10 +1,13 @@
 package host
 
 import (
+	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -89,13 +92,18 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 
 	stdoutObj := newStdioWritable(vmInstance, os.Stdout)
 	cols, tty := stdoutColumnsAndTTY()
-	stdoutObj.SetOwn("isTTY", tty)
+	// Like Node, isTTY is only present (true) on a terminal stream.
+	if tty.IsTruthy() {
+		stdoutObj.SetOwn("isTTY", tty)
+	}
 	if cols != vm.Undefined {
 		stdoutObj.SetOwn("columns", cols)
 	}
 
 	stderrObj := newStdioWritable(vmInstance, os.Stderr)
-	stderrObj.SetOwn("isTTY", stdinOrFdIsTTY(os.Stderr))
+	if t := stdinOrFdIsTTY(os.Stderr); t.IsTruthy() {
+		stderrObj.SetOwn("isTTY", t)
+	}
 
 	stdinObj := newStdinObject(vmInstance)
 
@@ -119,7 +127,6 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 	processObj.SetOwn("stderr", vm.NewValueFromPlainObject(stderrObj))
 	processObj.SetOwn("stdin", vm.NewValueFromPlainObject(stdinObj))
 	processObj.SetOwn("title", vm.NewString("noderati"))
-	processObj.SetOwn("exitCode", vm.IntegerValue(0))
 	processObj.SetOwn("emitWarning", vm.NewNativeFunction(1, false, "emitWarning", func(args []vm.Value) (vm.Value, error) {
 		return vm.Undefined, nil
 	}))
@@ -159,7 +166,30 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 			syscall.Umask(old)
 			return vm.NumberValue(float64(old)), nil
 		}
-		return vm.NumberValue(float64(syscall.Umask(int(modeArg(args[0], 0o022))))), nil
+		// Node's parseFileMode(mask, 'mask'): an octal string or a uint32.
+		mask := args[0]
+		if mask.IsString() {
+			str := mask.ToString()
+			m, err := strconv.ParseUint(str, 8, 32)
+			if err != nil || str == "" {
+				return vm.Undefined, newErrorWithProps(vmInstance, "TypeError",
+					"The argument 'mask' must be a 32-bit unsigned integer or an octal string. Received '"+str+"'",
+					"code", "ERR_INVALID_ARG_VALUE")
+			}
+			mask = vm.NumberValue(float64(m))
+		}
+		if !mask.IsNumber() {
+			return vm.Undefined, newNodeTypeError(vmInstance, "ERR_INVALID_ARG_TYPE",
+				`The "mask" argument must be of type number.`+receivedSuffix(vmInstance, mask))
+		}
+		if f := mask.ToFloat(); f != math.Trunc(f) {
+			return vm.Undefined, newErrorWithProps(vmInstance, "RangeError",
+				`The value of "mask" is out of range. It must be an integer. Received `+mask.ToString(), "code", "ERR_OUT_OF_RANGE")
+		} else if f < 0 || f > 4294967295 {
+			return vm.Undefined, newErrorWithProps(vmInstance, "RangeError",
+				`The value of "mask" is out of range. It must be >= 0 && <= 4294967295. Received `+mask.ToString(), "code", "ERR_OUT_OF_RANGE")
+		}
+		return vm.NumberValue(float64(syscall.Umask(int(mask.ToFloat()) & 0o777))), nil
 	}))
 	rt := vmInstance.GetAsyncRuntime()
 	processObj.SetOwn("nextTick", vm.NewNativeFunction(1, true, "nextTick", func(args []vm.Value) (vm.Value, error) {
@@ -198,6 +228,16 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 		return vm.Undefined, nil
 	}))
 	hrtimeFn := vm.NewNativeFunctionWithProps(1, false, "hrtime", func(args []vm.Value) (vm.Value, error) {
+		if t := argAt(args, 0); !t.IsUndefined() {
+			if !t.IsArray() {
+				return vm.Undefined, newNodeTypeError(vmInstance, "ERR_INVALID_ARG_TYPE",
+					`The "time" argument must be an instance of Array.`+receivedSuffix(vmInstance, t))
+			}
+			if n := t.AsArray().Length(); n != 2 {
+				return vm.Undefined, newErrorWithProps(vmInstance, "RangeError",
+					fmt.Sprintf(`The value of "time" is out of range. It must be 2. Received %d`, n), "code", "ERR_OUT_OF_RANGE")
+			}
+		}
 		return hrtimeValue(args), nil
 	})
 	if props := hrtimeFn.AsNativeFunctionWithProps(); props != nil && props.Properties != nil {
@@ -231,13 +271,40 @@ func (p *ProcessInitializer) InitRuntime(ctx *builtins.RuntimeContext) error {
 		_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
 		user := float64(ru.Utime.Sec)*1e6 + float64(ru.Utime.Usec)
 		system := float64(ru.Stime.Sec)*1e6 + float64(ru.Stime.Usec)
-		if prev := argAt(args, 0); prev.Type() == vm.TypeObject {
-			if u, ok := objOption(prev, "user"); ok {
-				user -= u.ToFloat()
+		// Node's cpuUsage(prevValue) validation, in its order.
+		if prev := argAt(args, 0); prev.IsTruthy() {
+			valid := func(v vm.Value) bool {
+				return v.IsNumber() && v.ToFloat() >= 0 && v.ToFloat() <= 9007199254740991
 			}
-			if s, ok := objOption(prev, "system"); ok {
-				system -= s.ToFloat()
+			field := func(name string) (vm.Value, error) {
+				v := vm.Undefined
+				if prev.Type() == vm.TypeObject {
+					v, _ = vmInstance.GetProperty(prev, name)
+				}
+				if valid(v) {
+					return v, nil
+				}
+				if name == "user" && (prev.Type() != vm.TypeObject || prev.IsArray()) {
+					return v, newNodeTypeError(vmInstance, "ERR_INVALID_ARG_TYPE",
+						`The "prevValue" argument must be of type object.`+receivedSuffix(vmInstance, prev))
+				}
+				if !v.IsNumber() {
+					return v, newNodeTypeError(vmInstance, "ERR_INVALID_ARG_TYPE",
+						`The "prevValue.`+name+`" property must be of type number.`+receivedSuffix(vmInstance, v))
+				}
+				return v, newErrorWithProps(vmInstance, "RangeError",
+					"The property 'prevValue."+name+"' is invalid. Received "+v.ToString(), "code", "ERR_INVALID_ARG_VALUE")
 			}
+			u, err := field("user")
+			if err != nil {
+				return vm.Undefined, err
+			}
+			sv, err := field("system")
+			if err != nil {
+				return vm.Undefined, err
+			}
+			user -= u.ToFloat()
+			system -= sv.ToFloat()
 		}
 		out := vm.NewObject(vmInstance.ObjectPrototype).AsPlainObject()
 		out.SetOwn("user", vm.NumberValue(user))
@@ -374,7 +441,9 @@ func writeCallback(args []vm.Value) vm.Value {
 func newStdinObject(vmInstance *vm.VM) *vm.PlainObject {
 	obj := newEventEmitterObject(vmInstance)
 	isTTY := stdinOrFdIsTTY(os.Stdin)
-	obj.SetOwn("isTTY", isTTY)
+	if isTTY.IsTruthy() {
+		obj.SetOwn("isTTY", isTTY)
+	}
 	obj.SetOwn("fd", vm.IntegerValue(0))
 	obj.SetOwn("isRaw", vm.False)
 	obj.SetOwn("readable", vm.True)
@@ -484,8 +553,8 @@ func ProcessExitCode(p *driver.Paserati) int {
 	if proc == nil {
 		return 0
 	}
-	code, ok := proc.GetOwn("exitCode")
-	if !ok || !code.IsNumber() {
+	code := processStateFor(vmInst).exitCode
+	if !code.IsNumber() {
 		return 0
 	}
 	return int(code.ToFloat())

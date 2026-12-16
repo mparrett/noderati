@@ -371,6 +371,7 @@ for (const name of [...Object.keys(resolveMethods), "reverse", "resolve"]) {
   promises[name] = (...args) => PromisesResolver.prototype[name].apply(promiseDefault, args);
 }
 globalThis.__noderatiDNSPromises = promises;
+Object.defineProperty(globalThis, "__noderatiDNSPromises", { enumerable: false });
 
 const {
   resolveAny, resolve4, resolve6, resolveCaa, resolveCname, resolveMx, resolveNs, resolveTlsa, resolveTxt,

@@ -312,8 +312,13 @@ func (s *httpServerState) doListen(args []vm.Value) vm.Value {
 		ln, err = net.Listen("unix", path)
 		errAddr = path
 	} else {
-		if host == "localhost" {
-			host = "127.0.0.1"
+		// Like Node, a hostname is resolved with dns.lookup (verbatim
+		// order) and the server binds the first address: "localhost" is
+		// ::1 where the system lists it first.
+		if host != "" && net.ParseIP(host) == nil {
+			if ips, lerr := net.DefaultResolver.LookupIP(context.Background(), "ip", host); lerr == nil && len(ips) > 0 {
+				host = ips[0].String()
+			}
 		}
 		ln, err = net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if errAddr == "" {

@@ -140,3 +140,48 @@ func TestSpawnSyncStillWorks(t *testing.T) {
 		t.Errorf("spawnSync status = %q, want 0", val.ToString())
 	}
 }
+
+// child_process.ChildProcess is Node's class: an unspawned child, spawn()
+// with the internal option shape, and spawn()/exec() children are
+// instances. Expected output from real Node v26.
+func TestChildProcessClassMatchesNode(t *testing.T) {
+	p := New([]string{"noderati"})
+	p.SetSkipTypeCheck(true)
+	if _, errs := p.RunCode(`import { ChildProcess, spawn, exec } from "node:child_process"; import EE from "node:events";
+let done; const finished = new Promise(r => done = r);
+const out = [];
+const c = new ChildProcess(); out.push(Object.keys(c), c.pid, c.ref(), c.unref(), ChildProcess.name, ChildProcess.length, Object.getPrototypeOf(ChildProcess) === EE);
+try { c.spawn(); } catch (e) { out.push(e.code, e.message); }
+try { c.spawn({}); } catch (e) { out.push(e.code, e.message); }
+const c2 = new ChildProcess(); out.push(c2.spawn({ file: "sh", args: ["sh", "-c", "echo $FOO"], envPairs: ["FOO=bar"], stdio: "pipe" }));
+let o = ""; c2.stdout.on("data", d => o += d);
+c2.on("close", (code) => {
+  out.push(o, code, c2.spawnfile, c2.spawnargs, c2 instanceof ChildProcess, c2.exitCode, typeof c2.pid);
+  const s = spawn("true"); out.push(s instanceof ChildProcess, s instanceof EE);
+  exec("true", (err) => { out.push(err); done(JSON.stringify(out)); });
+});
+globalThis.__cpResult = finished;
+`, driver.RunOptions{}); len(errs) > 0 {
+		t.Fatalf("RunCode: %v", errs[0])
+	}
+	val, errs := p.RunCode(`await globalThis.__cpResult`, driver.RunOptions{})
+	if len(errs) > 0 {
+		t.Fatalf("RunCode: %v", errs[0])
+	}
+	if want := `[["_events","_eventsCount","_maxListeners","_closesNeeded","_closesGot","connected","signalCode","exitCode","killed","spawnfile","_handle"],null,null,null,"ChildProcess",0,true,"ERR_INVALID_ARG_TYPE","The \"options\" argument must be of type object. Received undefined","ERR_INVALID_ARG_TYPE","The \"options.file\" property must be of type string. Received undefined",0,"bar\n",0,"sh",["sh","-c","echo $FOO"],true,0,"number",true,true,null]`; val.ToString() != want {
+		t.Errorf("got  %s\nwant %s", val.ToString(), want)
+	}
+}
+
+// spawn() children carry Node's spawnfile/spawnargs/connected; with
+// shell: true they name the shell. Expected values from real Node v26.
+func TestChildProcessSpawnArgs(t *testing.T) {
+	got, _ := runCJSFiles(t, map[string]string{"main.cjs": `
+const cp = require("child_process");
+const c = cp.spawn("true"); const s = cp.spawn("echo a", { shell: true });
+module.exports = JSON.stringify([c.spawnargs, c.spawnfile, c.connected, s.spawnargs, s.spawnfile]);
+`}, "main.cjs")
+	if want := `[["true"],"true",false,["/bin/sh","-c","echo a"],"/bin/sh"]`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

@@ -136,7 +136,8 @@ func installFileGlobal(p *driver.Paserati) {
 	// own addition of Blob to this same exports map, for the same
 	// reason: real code (`const { File } = require('node:buffer')`)
 	// expects it there, not just as a bare global.
-	if rec, err := p.LoadModule("buffer", "."); err == nil {
-		rec.GetExportValues()["File"] = fileCtor
-	}
+	setNativeExport(p, "buffer", "File", fileCtor)
+	// buffer.resolveObjectURL reads the blob: URL store the URL global
+	// (whatwg_url.go) keeps.
+	installLazyJSExports(p, "buffer", "noderati-internal:whatwg-url", []string{"resolveObjectURL"}, nil)
 }

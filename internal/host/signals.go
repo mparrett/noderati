@@ -1,6 +1,7 @@
 package host
 
 import (
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -77,10 +78,14 @@ func signalNameFromValue(v vm.Value) (string, syscall.Signal, bool) {
 // the same failure shape as the prependListener gap fixed just before it).
 func installProcessKill(vmInstance *vm.VM, processObj *vm.PlainObject) {
 	processObj.SetOwn("kill", vm.NewNativeFunction(2, false, "kill", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 || !args[0].IsNumber() {
-			return vm.False, nil
+		// Node: pid != (pid | 0) is ERR_INVALID_ARG_TYPE.
+		pidArg := argAt(args, 0)
+		pf := pidArg.ToFloat()
+		if math.IsNaN(pf) || pf != math.Trunc(pf) || pf < math.MinInt32 || pf > math.MaxInt32 || pidArg.Type() == vm.TypeObject {
+			return vm.Undefined, newNodeTypeError(vmInstance, "ERR_INVALID_ARG_TYPE",
+				`The "pid" argument must be of type number.`+receivedSuffix(vmInstance, pidArg))
 		}
-		pid := int(args[0].ToFloat())
+		pid := int(pf)
 		sig := syscall.SIGTERM
 		if len(args) > 1 && !args[1].IsUndefined() {
 			_, parsed, ok := signalNameFromValue(args[1])

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"golang.org/x/term"
 	"os"
 	"path/filepath"
 	"testing"
@@ -116,8 +117,13 @@ func TestProcessStdinIsTTY(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("RunCode: %v", errs[0])
 	}
-	if val.ToString() != "boolean,function" {
-		t.Errorf("stdin = %q, want boolean,function", val.ToString())
+	// As in Node, isTTY exists (true) only when stdin is a terminal.
+	want := "undefined,function"
+	if term.IsTerminal(0) {
+		want = "boolean,function"
+	}
+	if val.ToString() != want {
+		t.Errorf("stdin = %q, want %s", val.ToString(), want)
 	}
 }
 

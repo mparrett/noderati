@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"net/http"
@@ -113,21 +112,34 @@ func newHost(argv []string) *driver.Paserati {
 }
 
 func runEval(execPath, source string, print bool, rest []string) int {
+	return runSource(execPath, "[eval]", source, print, rest)
+}
+
+// runSource runs -e/-p code or a script piped on stdin. Like Node: code
+// with import/export runs as an ES module, anything else as a script
+// with CommonJS's require/module/exports globals.
+func runSource(execPath, name, source string, print bool, rest []string) int {
 	// Node's process.argv for -e/-p is [execPath, ...args]: the flag and
 	// the source aren't part of it.
 	argv := append([]string{execPath}, rest...)
 	p := newHost(argv)
 	p.SetSkipTypeCheck(true)
-	val, errs := p.RunCode(source, driver.RunOptions{Filename: "[eval]", Script: false, ModuleName: "[eval]"})
-	if len(errs) > 0 {
-		errors.DisplayErrors(errs, source)
-		return 1
+	script := !host.IsESMEntry(name+".js", source)
+	if script {
+		if err := host.PrepareEval(p, name); err != nil {
+			fmt.Fprintf(os.Stderr, "noderati: %s\n", err)
+			return 1
+		}
 	}
-	drainAsync(p)
+	val, errs := p.RunCode(source, driver.RunOptions{Filename: name, Script: script, ModuleName: name})
+	if len(errs) > 0 && !host.HandleTopLevelErrors(p, errs) {
+		errors.DisplayErrors(errs, source)
+		return host.ExitAfterUncaught(p)
+	}
 	if print && val != vm.Undefined {
 		fmt.Println(val.Inspect())
 	}
-	return host.ProcessExitCode(p)
+	return host.Finish(p)
 }
 
 func runFile(execPath, filename string, extra []string) int {
@@ -150,62 +162,41 @@ func runFile(execPath, filename string, extra []string) int {
 
 	var val vm.Value
 	var errs []errors.PaseratiError
-	if ext == ".ts" || ext == ".mts" || ext == ".mjs" || looksLikeESM(source) {
-		val, errs = p.RunCode(source, driver.RunOptions{ModuleName: abs})
+	if ext == ".ts" || ext == ".mts" || host.IsESMEntry(abs, source) {
+		host.PrepareESMEntry(p)
+		val, errs = host.RunESMEntry(p, source, abs)
 	} else {
 		val, errs = host.RunCJS(p, source, abs)
 	}
 	_ = val
-	if len(errs) > 0 {
+	if len(errs) > 0 && !host.HandleTopLevelErrors(p, errs) {
 		errors.DisplayErrors(errs, source)
-		return 1
+		return host.ExitAfterUncaught(p)
 	}
-	drainAsync(p)
-	return host.ProcessExitCode(p)
+	return host.Finish(p)
 }
 
-func drainAsync(p *driver.Paserati) {
-	if vmInst := p.GetVM(); vmInst != nil {
-		vmInst.DrainUntilIdle()
-	}
-}
-
-func looksLikeESM(source string) bool {
-	for _, line := range strings.Split(source, "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "import ") || strings.HasPrefix(trim, "export ") {
-			return true
-		}
-	}
-	return false
-}
-
+// runREPL is what a bare "noderati" does: like Node, a piped stdin is read
+// and run as a script, and a terminal gets node:repl's REPL.
 func runREPL(execPath string) int {
-	p := newHost([]string{execPath})
-	p.SetSkipTypeCheck(true)
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("noderati (Ctrl+D to exit)")
-	for {
-		fmt.Print("> ")
-		line, err := reader.ReadString('\n')
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
+		src, err := io.ReadAll(os.Stdin)
 		if err != nil {
-			if err == io.EOF {
-				fmt.Println()
-				return 0
-			}
 			fmt.Fprintf(os.Stderr, "noderati: %s\n", err)
 			return 1
 		}
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		val, errs := p.RunCode(line, driver.RunOptions{})
-		if len(errs) > 0 {
-			errors.DisplayErrors(errs, line)
-			continue
-		}
-		if val != vm.Undefined {
-			fmt.Println(val.Inspect())
-		}
+		return runSource(execPath, "[stdin]", host.StripShebang(string(src)), false, nil)
 	}
+	p := newHost([]string{execPath})
+	p.SetSkipTypeCheck(true)
+	if err := host.PrepareEval(p, "<repl>"); err != nil {
+		fmt.Fprintf(os.Stderr, "noderati: %s\n", err)
+		return 1
+	}
+	const start = `console.log("Welcome to Node.js " + process.version + ".\nType \".help\" for more information."); require("repl").start();`
+	if _, errs := p.RunCode(start, driver.RunOptions{Filename: "[repl]", Script: true, ModuleName: "[repl]"}); len(errs) > 0 {
+		errors.DisplayErrors(errs, start)
+		return 1
+	}
+	return host.Finish(p)
 }

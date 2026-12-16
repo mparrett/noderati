@@ -167,6 +167,7 @@ func setNativeExport(p *driver.Paserati, module, name string, value vm.Value) {
 		return
 	}
 	exports := rec.GetExportValues()
+	clearLeakedExport(p.GetVM(), name, exports[name])
 	exports[name] = value
 	if def, ok := exports["default"]; ok && def.Type() == vm.TypeObject {
 		def.AsPlainObject().SetOwn(name, value)

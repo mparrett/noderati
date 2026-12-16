@@ -41,6 +41,10 @@ func reportUncaughtCallbackException(vmInst *vm.VM, err error) {
 	if err == nil || workerUncaught(vmInst, err) {
 		return
 	}
+	if ee, ok := err.(vm.ExceptionError); ok && HandleUncaughtException(vmInst, ee.GetExceptionValue()) {
+		return
+	}
 	fmt.Fprintln(os.Stderr, vmInst.FormatUncaughtCallError(err))
+	emitProcessExit(vmInst, 1)
 	osExit(1)
 }

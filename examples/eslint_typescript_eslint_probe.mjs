@@ -10,6 +10,14 @@
 // this currently throws "TypeError: undefined is not a function" at
 // getTSConfigRootDirFromStack:31. Filed as
 // https://github.com/nooga/paserati/issues/492.
+//
+// Regressed (2026-12): eslint's CommonJS sources use JSDoc `/** @import */`
+// tags, which paserati turned into a SyntaxError (nooga/paserati#736,
+// worked around in noderati's CJS loader), and eslint now reaches the
+// Annex B escape() global (added). The remaining blocker is
+// nooga/paserati#737: in a .js file a subclass's `this.through = ...`
+// becomes a real field that wipes typescript-eslint's ScopeBase.through,
+// so parsing throws "Cannot read properties of undefined (reading 'push')".
 import { ESLint } from "eslint";
 import tseslint from "typescript-eslint";
 

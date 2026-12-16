@@ -1,35 +1,37 @@
 package host
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/nooga/paserati/pkg/driver"
 	"github.com/nooga/paserati/pkg/errors"
+	"github.com/nooga/paserati/pkg/lexer"
+	"github.com/nooga/paserati/pkg/parser"
 	"github.com/nooga/paserati/pkg/vm"
 )
 
+// The CommonJS loader itself (Module, Module._load, Module._extensions,
+// require.cache, require.main, module.children...) lives in JS, in the
+// node:module shim (module.go), so that the parts real packages patch -
+// Module.prototype.require, Module._resolveFilename, Module._extensions,
+// Module.wrap, require.cache deletions - behave as they do in Node. This
+// file is its Go half: resolution, reading, compiling a module wrapper,
+// loading builtins, and the entry points Go code (main.go, the ESM->CJS
+// interop wrapper) uses to reach that loader.
+
 // nativeRequireNames lists every module name `require()`/`require("node:x")`
-// should route to a Go-declared native module (via requireNative below)
-// instead of treating it as a file path to resolve. This is a second,
-// hand-maintained list of the same names installModules (host.go) already
-// declares via p.DeclareModule/DeclareModuleAlias — driver.Paserati doesn't
-// currently expose a way to ask "what module names are declared", so there
-// is nothing to derive this from automatically. A name declared in
-// installModules but missing here silently falls through to file
-// resolution and fails with "Cannot find module" on require() even though
-// import of the same name works fine (found the hard way: adding v8.go's
-// declareV8(p) call didn't make require("node:v8") work until this map was
-// also updated by hand) — when adding a new declareX(p) module, add its
-// name here too. Also now the source for Module.builtinModules
-// (builtinModulesArray below, added round 48) — a name missing here isn't
-// just an unreachable require(), it's a wrong answer to "is this a
-// builtin", which real code (jiti's own bundling check, found via
-// Module.builtinModules.includes(name)) can act on silently.
+// should route to a Go-declared native module or JS shim instead of
+// treating it as a file path to resolve. driver.Paserati doesn't expose
+// a way to ask "what module names are declared", so this is maintained by
+// hand: when adding a new declareX(p) module, add its name here too. It is
+// also the source for Module.builtinModules and module.isBuiltin.
 var nativeRequireNames = map[string]bool{
 	"fs": true, "path": true, "os": true, "util": true,
 	"assert": true, "url": true, "querystring": true,
@@ -45,133 +47,478 @@ var nativeRequireNames = map[string]bool{
 	"vm":                  true,
 	"net":                 true,
 	"tls":                 true,
-	// http/https (declareHTTP, round 68) missed this same list when they
-	// were added - the exact mistake this comment already warns about,
-	// caught here only because round 69's real-undici probe actually
-	// exercises require("node:http") via undici's own CJS internals
-	// (import()-based ESM loading never would have hit requireNative at
-	// all, so the gap was invisible until something require()'d these).
-	"http":  true,
-	"https": true,
-	// async_hooks (declareAsyncHooks, round 72) added directly here too,
-	// this time on purpose rather than found the hard way - the same
-	// require() gap net/tls/http/https hit is exactly what this comment
-	// warns about.
-	"async_hooks":     true,
-	"console":         true,
-	"timers":          true,
-	"timers/promises": true,
-	"dns":             true,
-	"dns/promises":    true,
-	"dgram":           true,
-	"zlib":            true,
-	"util/types":      true,
-	// http2 (declareHTTP2, round 94) added directly here too, same
-	// deliberate reason async_hooks's own comment above gives - a JS-
-	// shim-backed module (like stream/http/https before it) still needs
-	// a require("node:http2") route through requireNative, or it falls
-	// through to file resolution and fails with "Cannot find module"
-	// even though `import` of the same name works fine.
-	"http2": true,
+	"http":                true,
+	"https":               true,
+	"async_hooks":         true,
+	"console":             true,
+	"timers":              true,
+	"timers/promises":     true,
+	"dns":                 true,
+	"zlib":                true,
+	"util/types":          true,
+	"http2":               true,
+	"dgram":               true,
+	// Subpath builtins: import always worked for these (they are
+	// separately declared modules/shims), require() did not until they
+	// were listed here.
+	"assert/strict":     true,
+	"path/posix":        true,
+	"path/win32":        true,
+	"dns/promises":      true,
+	"readline/promises": true,
 }
 
-type cjsLoader struct {
-	p     *driver.Paserati
-	cache map[string]vm.Value // resolved path → module object (or native namespace)
+// schemeOnlyBuiltins can only be required with the node: prefix; the bare
+// name is an ordinary package specifier (Node's canBeRequiredWithoutScheme).
+var schemeOnlyBuiltins = map[string]bool{}
+
+// registerBuiltinName adds a builtin implemented by a later declareX call.
+func registerBuiltinName(name string) {
+	nativeRequireNames[name] = true
 }
 
-// StripShebang removes a leading #! line so CJS/JS files can be parsed.
-func StripShebang(source string) string {
-	if strings.HasPrefix(source, "#!") {
-		if i := strings.IndexByte(source, '\n'); i >= 0 {
-			return source[i+1:]
-		}
-		return ""
-	}
-	return source
+// registerSchemeOnlyBuiltin adds a builtin reachable only as node:name.
+func registerSchemeOnlyBuiltin(name string) {
+	schemeOnlyBuiltins[name] = true
 }
 
-// RunCJS executes CommonJS source with exports/require/module/__filename/__dirname.
-func RunCJS(p *driver.Paserati, source, filename string) (vm.Value, []errors.PaseratiError) {
-	return newCJSLoader(p).execFile(filename, StripShebang(source))
-}
-
-func newCJSLoader(p *driver.Paserati) *cjsLoader {
-	return &cjsLoader{p: p, cache: make(map[string]vm.Value)}
-}
-
-func declareCJSInterop(p *driver.Paserati) {
-	loader := newCJSLoader(p)
-	vmInst := p.GetVM()
-	proc, ok := vmInst.GetGlobal("process")
-	if !ok {
-		return
-	}
-	obj := proc.AsPlainObject()
-	if obj == nil {
-		return
-	}
-	obj.SetOwn("__noderatiCJSRequire", vm.NewNativeFunction(1, false, "__noderatiCJSRequire", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			return vm.Undefined, fmt.Errorf("cjsRequire: missing filename")
-		}
-		filename := args[0].ToString()
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			return vm.Undefined, err
-		}
-		val, errs := loader.execFile(filename, StripShebang(string(data)))
-		if len(errs) > 0 {
-			return vm.Undefined, fmt.Errorf("%s", errs[0].Error())
-		}
-		return val, nil
-	}))
-	obj.SetOwn("__noderatiCreateRequire", vm.NewNativeFunction(1, false, "__noderatiCreateRequire", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			return vm.Undefined, fmt.Errorf("createRequire: missing filename")
-		}
-		fromFile, err := resolveRequireFilename(args[0].ToString())
-		if err != nil {
-			return vm.Undefined, err
-		}
-		abs, err := filepath.Abs(fromFile)
-		if err != nil {
-			abs = fromFile
-		}
-		return loader.bindRequire(abs), nil
-	}))
-	obj.SetOwn("__noderatiNodeModulePaths", vm.NewNativeFunction(1, false, "__noderatiNodeModulePaths", func(args []vm.Value) (vm.Value, error) {
-		from := "."
-		if len(args) > 0 {
-			from = args[0].ToString()
-		}
-		dirs := nodeModulePaths(from)
-		vals := make([]vm.Value, len(dirs))
-		for i, d := range dirs {
-			vals[i] = vm.String(d)
-		}
-		return vm.NewArrayWithArgs(vals), nil
-	}))
-	obj.SetOwn("__noderatiBuiltinModules", builtinModulesArray())
-}
-
-// builtinModulesArray mirrors Module.builtinModules: every name this host
-// treats as a builtin (nativeRequireNames — the same list require() itself
-// checks), so "is this specifier a builtin" queries (e.g. jiti's own
-// `Module.builtinModules.includes(name)` bundling check) agree with what
-// require() actually does, rather than a separately-maintained list drifting
-// out of sync with it.
+// builtinModulesArray mirrors Module.builtinModules: every name require()
+// accepts without the node: scheme, sorted, followed by the scheme-only
+// ones with their prefix - the same shape and order as Node's list.
 func builtinModulesArray() vm.Value {
 	names := make([]string, 0, len(nativeRequireNames))
 	for name := range nativeRequireNames {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	var scheme []string
+	for name := range schemeOnlyBuiltins {
+		scheme = append(scheme, "node:"+name)
+	}
+	sort.Strings(scheme)
+	names = append(names, scheme...)
 	vals := make([]vm.Value, len(names))
 	for i, n := range names {
 		vals[i] = vm.String(n)
 	}
 	return vm.NewArrayWithArgs(vals)
+}
+
+// isBuiltinSpecifier reports whether specifier names a builtin the way
+// require() sees it (module.isBuiltin's semantics).
+func isBuiltinSpecifier(specifier string) bool {
+	if name, ok := strings.CutPrefix(specifier, "node:"); ok {
+		return nativeRequireNames[name] || schemeOnlyBuiltins[name]
+	}
+	return nativeRequireNames[specifier]
+}
+
+type cjsLoader struct {
+	p     *driver.Paserati
+	cache map[string]vm.Value // "native://name" -> builtin exports
+
+	// internals is the object the node:module shim registers (via the
+	// noderati-internal-cjs register() native) with the JS-side loader's
+	// entry points: runMain, loadForESM, createRequire.
+	internals vm.Value
+	loading   bool
+	importer  vm.Value // (specifier) => import(specifier)
+}
+
+var cjsLoaders sync.Map // *driver.Paserati -> *cjsLoader
+
+// loaderFor returns p's one CJS loader, shared by RunCJS, the ESM->CJS
+// interop wrapper and createRequire, so all of them see one module cache.
+func loaderFor(p *driver.Paserati) *cjsLoader {
+	if l, ok := cjsLoaders.Load(p); ok {
+		return l.(*cjsLoader)
+	}
+	l, _ := cjsLoaders.LoadOrStore(p, &cjsLoader{p: p, cache: make(map[string]vm.Value)})
+	return l.(*cjsLoader)
+}
+
+// StripShebang removes a leading #! line so CJS/JS files can be parsed.
+func StripShebang(source string) string {
+	if strings.HasPrefix(source, "#!") {
+		if i := strings.IndexByte(source, '\n'); i >= 0 {
+			return source[i:]
+		}
+		return ""
+	}
+	return source
+}
+
+// RunCJS executes CommonJS source as the main module (require.main ===
+// module) and returns its module.exports.
+func RunCJS(p *driver.Paserati, source, filename string) (vm.Value, []errors.PaseratiError) {
+	l := loaderFor(p)
+	internals, err := l.jsInternals()
+	if err != nil {
+		return vm.Undefined, []errors.PaseratiError{&errors.RuntimeError{Msg: err.Error()}}
+	}
+	abs := filename
+	if a, err := filepath.Abs(filename); err == nil {
+		abs = a
+	}
+	runMain, _ := l.p.GetVM().GetProperty(internals, "runMain")
+	val, err := l.p.GetVM().Call(runMain, vm.Undefined, []vm.Value{vm.NewString(abs), vm.NewString(source)})
+	if err != nil {
+		return vm.Undefined, []errors.PaseratiError{newModuleThrow(err)}
+	}
+	return val, nil
+}
+
+// PrepareEval sets up the globals node -e/-p code sees (require, module,
+// exports, __filename, __dirname) before it runs as a script.
+func PrepareEval(p *driver.Paserati, name string) error {
+	_, err := loaderFor(p).callInternal("prepareEval", vm.NewString(name))
+	return err
+}
+
+// jsInternals loads the node:module shim (once) and returns the loader
+// entry points it registered.
+func (l *cjsLoader) jsInternals() (vm.Value, error) {
+	if l.internals.Type() == vm.TypeObject {
+		return l.internals, nil
+	}
+	if l.loading {
+		return vm.Undefined, fmt.Errorf("noderati: CJS loader requested while it is still loading")
+	}
+	l.loading = true
+	defer func() { l.loading = false }()
+	if _, err := l.requireNative("module"); err != nil {
+		return vm.Undefined, err
+	}
+	if l.internals.Type() != vm.TypeObject {
+		return vm.Undefined, fmt.Errorf("noderati: node:module did not register its loader")
+	}
+	return l.internals, nil
+}
+
+func (l *cjsLoader) callInternal(name string, args ...vm.Value) (vm.Value, error) {
+	internals, err := l.jsInternals()
+	if err != nil {
+		return vm.Undefined, err
+	}
+	fn, err := l.p.GetVM().GetProperty(internals, name)
+	if err != nil {
+		return vm.Undefined, err
+	}
+	return l.p.GetVM().Call(fn, vm.Undefined, args)
+}
+
+func declareCJSInterop(p *driver.Paserati) {
+	l := loaderFor(p)
+	vmInst := p.GetVM()
+	declareCJSNatives(p, l)
+	proc, ok := vmInst.GetGlobal("process")
+	if !ok {
+		return
+	}
+	hidden := func(name string, v vm.Value) {
+		if err := jsDefineMethod(vmInst, proc, vm.NewString(name), v); err != nil {
+			if obj := proc.AsPlainObject(); obj != nil {
+				obj.SetOwn(name, v)
+			}
+		}
+	}
+	// The ESM wrapper generated for a CommonJS file (cjsESMWrapper) loads
+	// it through here, into the same Module._cache require() uses.
+	hidden("__noderatiCJSRequire", vm.NewNativeFunction(1, false, "__noderatiCJSRequire", func(args []vm.Value) (vm.Value, error) {
+		if len(args) == 0 {
+			return vm.Undefined, fmt.Errorf("cjsRequire: missing filename")
+		}
+		return l.callInternal("loadForESM", args[0])
+	}))
+	hidden("__noderatiCreateRequire", vm.NewNativeFunction(1, false, "__noderatiCreateRequire", func(args []vm.Value) (vm.Value, error) {
+		return l.callInternal("createRequire", argAt(args, 0))
+	}))
+}
+
+// declareCJSNatives declares noderati-internal-cjs, the Go primitives the
+// JS loader in the node:module shim is built on.
+func declareCJSNatives(p *driver.Paserati, l *cjsLoader) {
+	vmInst := p.GetVM()
+	fn := func(name string, arity int, f func(args []vm.Value) (vm.Value, error)) vm.Value {
+		return vm.NewNativeFunction(arity, false, name, f)
+	}
+	str := func(args []vm.Value, i int) string {
+		if i < len(args) && args[i].IsString() {
+			return args[i].ToString()
+		}
+		return ""
+	}
+	p.DeclareModule("noderati-internal-cjs", func(m *driver.ModuleBuilder) {
+		m.Const("register", fn("register", 1, func(args []vm.Value) (vm.Value, error) {
+			l.internals = argAt(args, 0)
+			return vm.Undefined, nil
+		}))
+		m.Const("builtinModules", builtinModulesArray())
+		m.Const("isBuiltin", fn("isBuiltin", 1, func(args []vm.Value) (vm.Value, error) {
+			return vm.BooleanValue(isBuiltinSpecifier(str(args, 0))), nil
+		}))
+		// canBeRequiredWithoutScheme: 1, scheme-only: 2, not a builtin: 0.
+		m.Const("builtinKind", fn("builtinKind", 1, func(args []vm.Value) (vm.Value, error) {
+			name := str(args, 0)
+			switch {
+			case nativeRequireNames[name]:
+				return vm.IntegerValue(1), nil
+			case schemeOnlyBuiltins[name]:
+				return vm.IntegerValue(2), nil
+			}
+			return vm.IntegerValue(0), nil
+		}))
+		m.Const("loadBuiltin", fn("loadBuiltin", 1, func(args []vm.Value) (vm.Value, error) {
+			return l.requireNative(str(args, 0))
+		}))
+		// resolve(request, parentFilename) -> absolute filename, or "" when
+		// nothing matches (the JS side builds Node's MODULE_NOT_FOUND).
+		m.Const("resolve", fn("resolve", 2, func(args []vm.Value) (vm.Value, error) {
+			from := str(args, 1)
+			if from == "" {
+				cwd, _ := os.Getwd()
+				from = filepath.Join(cwd, "[eval]")
+			}
+			resolved, err := l.resolveFile(str(args, 0), from)
+			if err != nil {
+				return vm.NewString(""), nil
+			}
+			// Node's realpath: one cache entry per real file, however
+			// many symlinked paths reach it.
+			if real, err := canonicalPath(resolved); err == nil {
+				resolved = real
+			}
+			return vm.NewString(resolved), nil
+		}))
+		m.Const("readFile", fn("readFile", 1, func(args []vm.Value) (vm.Value, error) {
+			data, err := os.ReadFile(str(args, 0))
+			if err != nil {
+				return vm.Undefined, simpleNodeError(vmInst, "ENOENT", fmt.Sprintf("ENOENT: no such file or directory, open '%s'", str(args, 0)))
+			}
+			return vm.NewString(string(data)), nil
+		}))
+		m.Const("exists", fn("exists", 1, func(args []vm.Value) (vm.Value, error) {
+			info, err := os.Stat(str(args, 0))
+			return vm.BooleanValue(err == nil && !info.IsDir()), nil
+		}))
+		// compile(content, filename[, wrappedSource]) -> the module wrapper
+		// function. wrappedSource is set when Module.wrap/Module.wrapper was
+		// replaced; it is then compiled as given.
+		m.Const("compile", fn("compile", 3, func(args []vm.Value) (vm.Value, error) {
+			filename := str(args, 1)
+			var wrapped string
+			if len(args) > 2 && args[2].IsString() {
+				wrapped = args[2].ToString()
+			} else {
+				source := patchCJSSource(StripShebang(str(args, 0)), filename)
+				// No newline between the wrapper's opening brace and the
+				// source, so reported line numbers stay the file's own.
+				wrapped = "(function (exports, require, module, __filename, __dirname) {" + source + "\n})"
+			}
+			fnVal, errs := l.p.RunScript(wrapped, filename)
+			if len(errs) > 0 {
+				if mt, ok := errs[0].(vm.ExceptionError); ok {
+					return vm.Undefined, mt
+				}
+				return vm.Undefined, simpleSyntaxError(vmInst, errs[0].Error())
+			}
+			return fnVal, nil
+		}))
+		// format(filename, source) -> "module" | "commonjs" | "json" |
+		// "addon" | "wasm", Node's format for a file require() loads.
+		m.Const("format", fn("format", 2, func(args []vm.Value) (vm.Value, error) {
+			return vm.NewString(cjsFormat(str(args, 0), str(args, 1))), nil
+		}))
+		m.Const("promiseState", fn("promiseState", 1, func(args []vm.Value) (vm.Value, error) {
+			p := argAt(args, 0)
+			state, value := "fulfilled", p
+			if p.Type() == vm.TypePromise {
+				po := p.AsPromise()
+				switch po.GetState() {
+				case vm.PromisePending:
+					state, value = "pending", vm.Undefined
+				case vm.PromiseRejected:
+					state, value = "rejected", po.Result
+				default:
+					value = po.Result
+				}
+			}
+			return vm.NewArrayWithArgs([]vm.Value{vm.NewString(state), value}), nil
+		}))
+		m.Const("nodeModulePaths", fn("nodeModulePaths", 1, func(args []vm.Value) (vm.Value, error) {
+			from := str(args, 0)
+			if from == "" {
+				from = "."
+			}
+			if abs, err := filepath.Abs(from); err == nil {
+				from = abs
+			}
+			return stringArray(nodeModulePaths(from)), nil
+		}))
+		m.Const("fileURLToPath", fn("fileURLToPath", 1, func(args []vm.Value) (vm.Value, error) {
+			s, err := resolveRequireFilename(str(args, 0))
+			if err != nil {
+				return vm.Undefined, newNodeTypeError(vmInst, "ERR_INVALID_URL", "Invalid URL")
+			}
+			return vm.NewString(s), nil
+		}))
+		m.Const("findPackageJSON", fn("findPackageJSON", 2, func(args []vm.Value) (vm.Value, error) {
+			if found := findPackageJSONFrom(str(args, 0), args[1].IsTruthy()); found != "" {
+				return vm.NewString(found), nil
+			}
+			return vm.Undefined, nil
+		}))
+		// syntaxCheck(source): undefined when source parses as a script,
+		// else {message, recoverable}; recoverable means the input merely
+		// ended early (an open block, call or template), which the REPL
+		// answers by reading another line.
+		m.Const("syntaxCheck", fn("syntaxCheck", 1, func(args []vm.Value) (vm.Value, error) {
+			msg, recoverable, ok := syntaxCheck(str(args, 0))
+			if ok {
+				return vm.Undefined, nil
+			}
+			obj := vm.NewObject(vmInst.ObjectPrototype).AsPlainObject()
+			obj.SetOwn("message", vm.NewString(msg))
+			obj.SetOwn("recoverable", vm.BooleanValue(recoverable))
+			return vm.NewValueFromPlainObject(obj), nil
+		}))
+		m.Const("hasTopLevelAwait", fn("hasTopLevelAwait", 1, func(args []vm.Value) (vm.Value, error) {
+			data, err := os.ReadFile(str(args, 0))
+			if err != nil {
+				return vm.False, nil
+			}
+			return vm.BooleanValue(hasTopLevelAwait(string(data))), nil
+		}))
+		m.Const("tmpdir", fn("tmpdir", 0, func(args []vm.Value) (vm.Value, error) {
+			return vm.NewString(strings.TrimSuffix(os.TempDir(), string(os.PathSeparator))), nil
+		}))
+		m.Const("syncBuiltinESMExports", fn("syncBuiltinESMExports", 0, func(args []vm.Value) (vm.Value, error) {
+			syncBuiltinESMExports(p)
+			return vm.Undefined, nil
+		}))
+		// stripTypes(code) -> stripped string, or [code, message] when the
+		// source uses TypeScript that strip-only mode can't erase.
+		m.Const("stripTypes", fn("stripTypes", 1, func(args []vm.Value) (vm.Value, error) {
+			out, code, msg := stripTypeScriptTypes(str(args, 0))
+			if code != "" {
+				return vm.NewArrayWithArgs([]vm.Value{vm.NewString(code), vm.NewString(msg)}), nil
+			}
+			return vm.NewString(out), nil
+		}))
+		m.Const("packageRoot", fn("packageRoot", 2, func(args []vm.Value) (vm.Value, error) {
+			pkgName, _ := splitPackageSpecifier(str(args, 0))
+			dir, err := findPackageDir(filepath.Dir(str(args, 1)), pkgName)
+			if err != nil {
+				return vm.Undefined, nil
+			}
+			return vm.NewString(dir), nil
+		}))
+	})
+}
+
+func simpleSyntaxError(vmInst *vm.VM, message string) error {
+	exception := vm.Undefined
+	if ctor, ok := vmInst.GetGlobal("SyntaxError"); ok {
+		if v, err := vmInst.Construct(ctor, []vm.Value{vm.NewString(message)}); err == nil {
+			exception = v
+		}
+	}
+	return &simpleException{exception: exception, message: message}
+}
+
+func stringArray(items []string) vm.Value {
+	vals := make([]vm.Value, len(items))
+	for i, s := range items {
+		vals[i] = vm.NewString(s)
+	}
+	return vm.NewArrayWithArgs(vals)
+}
+
+// cjsFormat is the format Node's require() picks for filename: by
+// extension, then the nearest package.json "type", then (for an untyped
+// .js) syntax detection - a file that only parses as an ES module is one.
+func cjsFormat(filename, source string) string {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".mjs", ".mts":
+		return "module"
+	case ".cjs", ".cts":
+		return "commonjs"
+	case ".json":
+		return "json"
+	case ".node":
+		return "addon"
+	case ".wasm":
+		return "wasm"
+	case ".js", ".ts":
+		switch packageTypeFor(filepath.Dir(filename)) {
+		case "module":
+			return "module"
+		case "commonjs":
+			return "commonjs"
+		}
+		if hasESMSyntax(source) {
+			return "module"
+		}
+	}
+	return "commonjs"
+}
+
+// hasESMSyntax reports whether source has a top-level import/export
+// declaration (cheap regex pre-check, confirmed with a real parse).
+func hasESMSyntax(source string) bool {
+	if !looksLikeESMSource(source) {
+		return false
+	}
+	prog, errs := parser.NewParser(lexer.NewLexer(source)).ParseProgram()
+	if len(errs) > 0 || prog == nil {
+		return false
+	}
+	for _, stmt := range prog.Statements {
+		switch stmt.(type) {
+		case *parser.ImportDeclaration, *parser.ExportNamedDeclaration,
+			*parser.ExportDefaultDeclaration, *parser.ExportAllDeclaration:
+			return true
+		}
+	}
+	return false
+}
+
+var packageTypeCache sync.Map // dir -> "module" | "commonjs" | ""
+
+// packageTypeFor is the "type" field of the package.json nearest to dir
+// (stopping at the first package.json found, as Node does).
+func packageTypeFor(dir string) string {
+	if v, ok := packageTypeCache.Load(dir); ok {
+		return v.(string)
+	}
+	typ := ""
+	if data, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+		typ = packageJSONType(data)
+	} else if parent := filepath.Dir(dir); parent != dir && filepath.Base(dir) != "node_modules" {
+		typ = packageTypeFor(parent)
+	}
+	packageTypeCache.Store(dir, typ)
+	return typ
+}
+
+// findPackageJSONFrom walks up from start (a file or directory) to the
+// nearest package.json. With isDir, start is itself a directory.
+func findPackageJSONFrom(start string, isDir bool) string {
+	dir := start
+	if !isDir {
+		dir = filepath.Dir(start)
+	}
+	for {
+		candidate := filepath.Join(dir, "package.json")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 func resolveRequireFilename(filenameOrURL string) (string, error) {
@@ -188,97 +535,16 @@ func resolveRequireFilename(filenameOrURL string) (string, error) {
 	return filenameOrURL, nil
 }
 
-func (l *cjsLoader) bindRequire(fromFile string) vm.Value {
-	reqFn := vm.NewNativeFunctionWithProps(1, false, "require", func(args []vm.Value) (vm.Value, error) {
-		spec := ""
-		if len(args) > 0 {
-			spec = args[0].ToString()
-		}
-		return l.require(spec, fromFile)
-	})
-	props := reqFn.AsNativeFunctionWithProps()
-	if props == nil || props.Properties == nil {
-		return reqFn
-	}
-
-	// require.resolve(specifier[, options]): delegates to the same
-	// resolveSpecifier logic require() itself uses to actually load a
-	// module - this returns the path instead of loading it, it doesn't
-	// implement a separate resolution algorithm. options.paths (real
-	// Node's override-the-search-directories option) is honored by
-	// anchoring resolution at its first entry, matching the one real
-	// caller found so far (jiti's own `nativeRequire.resolve(spec,
-	// {paths})`, which passes exactly one directory in practice) - a
-	// scoped delegation, not the real multi-directory search Phase 4's
-	// node_modules walk-up work will eventually replace this with (see
-	// docs/real-node-plan.md).
-	resolveFn := vm.NewNativeFunctionWithProps(1, true, "resolve", func(args []vm.Value) (vm.Value, error) {
-		if len(args) == 0 {
-			return vm.Undefined, fmt.Errorf("require.resolve: missing specifier")
-		}
-		spec := args[0].ToString()
-		anchor := fromFile
-		if len(args) > 1 && args[1].IsObject() {
-			if obj := args[1].AsPlainObject(); obj != nil {
-				if pathsVal, ok := obj.GetOwn("paths"); ok && pathsVal.IsArray() {
-					if arr := pathsVal.AsArray(); arr != nil && arr.Length() > 0 {
-						anchor = filepath.Join(arr.Get(0).ToString(), "_")
-					}
-				}
-			}
-		}
-		resolved, err := l.resolveSpecifier(spec, anchor)
-		if err != nil {
-			return vm.Undefined, fmt.Errorf("Cannot find module '%s'", spec)
-		}
-		return vm.String(resolved), nil
-	})
-	if rprops := resolveFn.AsNativeFunctionWithProps(); rprops != nil && rprops.Properties != nil {
-		rprops.Properties.SetOwn("paths", vm.NewNativeFunction(1, false, "paths", func(_ []vm.Value) (vm.Value, error) {
-			dirs := nodeModulePaths(filepath.Dir(fromFile))
-			vals := make([]vm.Value, len(dirs))
-			for i, d := range dirs {
-				vals[i] = vm.String(d)
-			}
-			return vm.NewArrayWithArgs(vals), nil
-		}))
-	}
-	props.Properties.SetOwn("resolve", resolveFn)
-	// .cache/.extensions/.main: real Node's require carries these too, but
-	// nothing found so far reads them beyond copying them onto jiti's own
-	// wrapper object (see the #254 follow-up investigation in
-	// docs/real-node-plan.md) - present so that copy doesn't read
-	// undefined, not a real cache/extension-loader implementation.
-	props.Properties.SetOwn("cache", vm.NewObject(l.p.GetVM().ObjectPrototype))
-	props.Properties.SetOwn("extensions", vm.NewObject(l.p.GetVM().ObjectPrototype))
-	props.Properties.SetOwn("main", vm.Undefined)
-	return reqFn
-}
-
-// resolveSpecifier is require.resolve()'s logic: like require(), but
-// returns the resolved location instead of loading it. Native/builtin
-// modules resolve to their own bare name, matching real Node.
-func (l *cjsLoader) resolveSpecifier(specifier, fromFile string) (string, error) {
-	spec := strings.TrimPrefix(specifier, "node:")
-	if nativeRequireNames[spec] {
-		// Real Node's require.resolve("node:fs") returns "node:fs" verbatim,
-		// not the stripped "fs" - the prefix round-trips. Return the
-		// original specifier, not the trimmed lookup key.
-		return specifier, nil
-	}
-	return l.resolveFile(specifier, fromFile)
-}
-
 // nodeModulePaths mirrors Module._nodeModulePaths(from): every ancestor
 // directory's "node_modules" subdirectory, closest first, up to the
-// filesystem root. Pure path arithmetic (no package.json/exports-field
-// handling), unlike Phase 4's still-pending real resolution algorithm -
-// this is the same well-defined utility real Node ships under this name.
+// filesystem root (a directory already named node_modules isn't doubled).
 func nodeModulePaths(from string) []string {
 	dir := filepath.Clean(from)
 	var paths []string
 	for {
-		paths = append(paths, filepath.Join(dir, "node_modules"))
+		if filepath.Base(dir) != "node_modules" {
+			paths = append(paths, filepath.Join(dir, "node_modules"))
+		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
@@ -288,139 +554,11 @@ func nodeModulePaths(from string) []string {
 	return paths
 }
 
-// requireJSON handles `require("./x.json")`/`require("../package.json")` -
-// real Node's own CJS loader (Module._extensions['.json']) parses a
-// required .json file's content as JSON and hands back the parsed value
-// as module.exports; it never runs the file's raw text as JS source the
-// way every other extension does. execFile's own CJS function-wrapper
-// unconditionally did exactly that before this existed - found the hard
-// way chasing the real Bedrock investigation (docs/real-node-plan.md,
-// round 96): @aws-sdk/client-bedrock-runtime's own dist-cjs
-// runtimeConfig.js does `require("../package.json")` for its own
-// package-version metadata, and wrapping that file's raw `{ "name":
-// ..., ... }` content in `(function (exports, require, module, ...) {
-// ... })` and parsing it as a JS function body is a syntax error
-// ("Expression expected") - a labeled-statement misparse of what's
-// actually a JSON object, not a JS block.
-//
-// Delegates to the real, engine-native JSON.parse (rather than a
-// separate hand-rolled Go-side JSON-to-vm.Value converter) so parsing
-// semantics - number formats, key ordering, everything - match exactly
-// what parsing this same text via JS code would produce, with nothing
-// to keep in sync.
-func (l *cjsLoader) requireJSON(resolved, source string) (vm.Value, error) {
-	abs, err := canonicalPath(resolved)
-	if err != nil {
-		abs = resolved
-	}
-	if cached, ok := l.cache[abs]; ok {
-		return l.moduleExports(cached), nil
-	}
-
-	vmInst := l.p.GetVM()
-	jsonGlobal, ok := vmInst.GetGlobal("JSON")
-	if !ok {
-		return vm.Undefined, fmt.Errorf("JSON global not available to parse %q", resolved)
-	}
-	jsonObj := jsonGlobal.AsPlainObject()
-	if jsonObj == nil {
-		return vm.Undefined, fmt.Errorf("JSON global not an object, cannot parse %q", resolved)
-	}
-	parseFn, ok := jsonObj.Get("parse")
-	if !ok {
-		return vm.Undefined, fmt.Errorf("JSON.parse not available to parse %q", resolved)
-	}
-	parsed, err := vmInst.Call(parseFn, vm.Undefined, []vm.Value{vm.String(source)})
-	if err != nil {
-		return vm.Undefined, fmt.Errorf("invalid JSON in %q: %w", resolved, err)
-	}
-
-	moduleVal := vm.NewObject(vmInst.ObjectPrototype)
-	modObj := moduleVal.AsPlainObject()
-	modObj.SetOwn("exports", parsed)
-	moduleVal = vm.NewValueFromPlainObject(modObj)
-	l.cache[abs] = moduleVal
-	return parsed, nil
-}
-
-func (l *cjsLoader) execFile(filename, source string) (vm.Value, []errors.PaseratiError) {
-	abs, err := canonicalPath(filename)
-	if err != nil {
-		abs = filename
-	}
-	if cached, ok := l.cache[abs]; ok {
-		return l.moduleExports(cached), nil
-	}
-
-	source = patchCJSSource(source, abs)
-
-	vmInst := l.p.GetVM()
-	exportsVal := vm.NewObject(vmInst.ObjectPrototype)
-	moduleVal := vm.NewObject(vmInst.ObjectPrototype)
-	modObj := moduleVal.AsPlainObject()
-	modObj.SetOwn("exports", exportsVal)
-	moduleVal = vm.NewValueFromPlainObject(modObj)
-	l.cache[abs] = moduleVal
-
-	fromFile := abs
-	requireFn := l.bindRequire(fromFile)
-
-	// No newline between the wrapper's opening brace and source: inserting
-	// one would push every line of the real file's error positions down by
-	// one, which is exactly the kind of noderati-side position corruption
-	// docs/real-node-plan.md's Phase 1 item 5 (and paserati#148) is about —
-	// paserati reports positions faithfully for whatever text it's given;
-	// wrapping shouldn't be the thing that makes those positions wrong.
-	// Safe: `{` can't combine with source's first token into something
-	// else, and nothing about CJS wrapping needs source to start at a
-	// fresh line. (A file whose real content is entirely on one line —
-	// e.g. a minified bundle — still gets a fixed, small column offset
-	// from the prefix text itself; only the line number is fully fixed by
-	// this, not every column on line 1.)
-	wrapped := "(function (exports, require, module, __filename, __dirname) {" + source + "\n})"
-	fn, errs := l.p.RunScript(wrapped, abs)
-	if len(errs) > 0 {
-		return vm.Undefined, errs
-	}
-
-	// Real Node's CJS wrapper calls the module function with `this` bound
-	// to `module.exports` (not `undefined` and not `globalThis`) - the
-	// same object as the `exports` parameter, until the module reassigns
-	// `module.exports` to something else. The wrapper function isn't
-	// strict-mode, so passing `vm.Undefined` here would (correctly, per
-	// ordinary non-strict `this`-substitution rules) resolve to
-	// `globalThis` instead - a real behavioral gap from real Node found via
-	// jiti's real transform pipeline (a real webpack-bundled CJS module
-	// using top-level `this` freely, per docs/real-node-plan.md's
-	// investigation into paserati#262/#263's aftermath).
-	_, err = vmInst.Call(fn, exportsVal, []vm.Value{
-		exportsVal,
-		requireFn,
-		moduleVal,
-		vm.String(abs),
-		vm.String(filepath.Dir(abs)),
-	})
-	if err != nil {
-		return vm.Undefined, []errors.PaseratiError{newModuleThrow(err)}
-	}
-	return l.moduleExports(moduleVal), nil
-}
-
 // moduleThrow wraps a real, thrown JS exception that crossed a required
-// module's own vm.Call boundary. It's an errors.PaseratiError (so execFile
+// module's own vm.Call boundary. It's an errors.PaseratiError (so RunCJS
 // can return it through its normal []errors.PaseratiError channel, and the
-// top-level RunCJS entry point's error display still works), but it also
-// implements vm.ExceptionError, carrying the raw exception Value — so
-// require()'s own Go-error return can hand a *nested* require() failure's
-// real exception straight back to paserati's native-function-error
-// handling (vm.go's `if ee, ok := err.(ExceptionError); ok { ... }`
-// branch), instead of forcing it to construct a brand-new wrapper Error
-// from an already-formatted, stringified message. Before paserati#130/#142
-// were fixed, every nested require() failure lost its real exception
-// anyway (replaced by a generic message, or literally `null`); now that a
-// real exception does survive a reentrant vm.Call(), this is what stops
-// noderati's own require() from re-flattening it into an unreadable,
-// multiply-wrapped "Runtime Error (...): VM exception: {...}" string.
+// top-level error display still works), but it also implements
+// vm.ExceptionError, carrying the raw exception Value.
 type moduleThrow struct {
 	*errors.RuntimeError
 	exception vm.Value
@@ -441,72 +579,22 @@ func newModuleThrow(err error) *moduleThrow {
 
 func (e *moduleThrow) GetExceptionValue() vm.Value { return e.exception }
 
-func (l *cjsLoader) moduleExports(moduleVal vm.Value) vm.Value {
-	obj := moduleVal.AsPlainObject()
-	if obj == nil {
-		return moduleVal
-	}
-	if getter, _, ok, _, _ := obj.GetOwnAccessor("exports"); ok && getter.IsCallable() {
-		val, err := l.p.GetVM().Call(getter, moduleVal, nil)
-		if err == nil {
-			return val
-		}
-	}
-	exp, ok := obj.Get("exports")
-	if !ok {
-		return vm.Undefined
-	}
-	return exp
-}
-
-func (l *cjsLoader) require(specifier, fromFile string) (vm.Value, error) {
-	spec := strings.TrimPrefix(specifier, "node:")
+func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 	if spec == "process" {
 		if proc, ok := l.p.GetVM().GetGlobal("process"); ok {
 			return proc, nil
 		}
 	}
-	if nativeRequireNames[spec] {
-		return l.requireNative(spec)
-	}
-
-	resolved, err := l.resolveFile(specifier, fromFile)
-	if err != nil {
-		return vm.Undefined, fmt.Errorf("Cannot find module '%s'", specifier)
-	}
-	if cached, ok := l.cache[resolved]; ok {
-		return l.moduleExports(cached), nil
-	}
-
-	data, err := os.ReadFile(resolved)
-	if err != nil {
-		return vm.Undefined, fmt.Errorf("Cannot find module '%s'", specifier)
-	}
-	if strings.EqualFold(filepath.Ext(resolved), ".json") {
-		return l.requireJSON(resolved, string(data))
-	}
-	val, errs := l.execFile(resolved, StripShebang(string(data)))
-	if len(errs) > 0 {
-		// A real thrown exception (moduleThrow) is returned as-is so its
-		// raw value survives the native-call boundary intact — see
-		// moduleThrow's doc comment. Anything else (a parse/compile
-		// failure, which has no JS exception value to preserve) still
-		// gets flattened to a plain Go error message, as before.
-		if mt, ok := errs[0].(*moduleThrow); ok {
-			return vm.Undefined, mt
-		}
-		return vm.Undefined, fmt.Errorf("%s", errs[0].Error())
-	}
-	return val, nil
-}
-
-func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 	cacheKey := "native://" + spec
 	if cached, ok := l.cache[cacheKey]; ok {
 		return cached, nil
 	}
 
-	rec, err := l.p.LoadModule(spec, ".")
+	loadSpec := spec
+	if schemeOnlyBuiltins[spec] {
+		loadSpec = "node:" + spec
+	}
+	rec, err := l.p.LoadModule(loadSpec, ".")
 	if err != nil {
 		return vm.Undefined, fmt.Errorf("Cannot find module '%s'", spec)
 	}
@@ -514,20 +602,27 @@ func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 		return vm.Undefined, fmt.Errorf("Cannot find module '%s'", spec)
 	}
 
-	// LoadModule alone only resolves/parses/compiles — a Go-declared native
+	// LoadModule alone only resolves/parses/compiles - a Go-declared native
 	// module's exports are populated directly at declare time, but a
-	// text-source module (e.g. one of our JS shims, like child_process's
-	// or diagnostics_channel's) needs actually running to populate
-	// ExportValues. Force that run once, here, before reading exports.
-	// (Used to also need a same-module fallback for paserati#165 — a
-	// reentrant RunModuleWithValue call silently no-op'd export
-	// collection — fixed upstream now, verified via debug instrumentation
-	// that ExportValues comes back populated after this call, so the
-	// fallback was deleted rather than left as unreachable insurance.)
-	vals, err := shimModuleExports(l.p, spec, rec)
-	if err != nil {
-		return vm.Undefined, err
+	// text-source module (one of our JS shims) needs actually running.
+	// That goes through the engine's own import(), so a shim already
+	// evaluated as some ES module's dependency is reused rather than run a
+	// second time (which would make require("assert/strict") !==
+	// require("assert").strict, two copies of every class, ...).
+	if len(rec.GetExportValues()) == 0 {
+		ns, err := l.importNamespace(loadSpec)
+		if err != nil {
+			return vm.Undefined, err
+		}
+		def, err := l.p.GetVM().GetProperty(ns, "default")
+		if err != nil || def.IsUndefined() || def.Type() == vm.TypeNull {
+			def = ns
+		}
+		l.cache[cacheKey] = def
+		sweepNativeExportGlobals(l.p.GetVM(), true)
+		return def, nil
 	}
+	vals := rec.GetExportValues()
 	var ns vm.Value
 	if def, ok := vals["default"]; ok && !def.IsUndefined() && def.Type() != vm.TypeNull {
 		ns = def
@@ -542,23 +637,43 @@ func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 		ns = vm.NewValueFromPlainObject(obj)
 	}
 	l.cache[cacheKey] = ns
+	sweepNativeExportGlobals(l.p.GetVM(), true)
 	return ns, nil
 }
 
+// importNamespace is a synchronous import(specifier): the engine evaluates
+// the module graph before import() returns, so the promise is already
+// settled unless the graph uses top-level await.
+func (l *cjsLoader) importNamespace(specifier string) (vm.Value, error) {
+	vmInst := l.p.GetVM()
+	if !l.importer.IsCallable() {
+		fn, errs := l.p.RunScript("(function (specifier) { return import(specifier); })", "noderati:import")
+		if len(errs) > 0 {
+			return vm.Undefined, fmt.Errorf("%s", errs[0].Error())
+		}
+		l.importer = fn
+	}
+	promise, err := vmInst.Call(l.importer, vm.Undefined, []vm.Value{vm.NewString(specifier)})
+	if err != nil {
+		return vm.Undefined, err
+	}
+	if promise.Type() != vm.TypePromise {
+		return promise, nil
+	}
+	po := promise.AsPromise()
+	sweepNativeExportGlobals(vmInst, false)
+	switch po.GetState() {
+	case vm.PromiseFulfilled:
+		return po.Result, nil
+	case vm.PromiseRejected:
+		return vm.Undefined, &simpleException{exception: po.Result, message: po.Result.ToString()}
+	}
+	return vm.Undefined, fmt.Errorf("noderati: module %s did not finish evaluating synchronously", specifier)
+}
+
 func (l *cjsLoader) resolveFile(specifier, fromFile string) (string, error) {
-	// Real Node treats a bare "." or ".." exactly like "./" or "../" - a
-	// relative specifier naming the current or parent directory, not a
-	// package name to look up in node_modules (the two aren't the same
-	// string: strings.HasPrefix(".", "./") is false, since "." is shorter
-	// than "./", so this needs its own check rather than falling out of
-	// the prefix check below). Without this, `require(".")` - real
-	// webpack's own real, unmodified `lib/Compiler.js` does exactly this
-	// to reach back to its own package's public API (`webpack/lib/
-	// index.js`, via ordinary directory-relative resolution) - fell
-	// through to the bare-package-specifier branch below, which tried to
-	// find a node_modules package literally named "." and failed with
-	// "Cannot find module '.'" instead of resolving to the calling
-	// file's own directory.
+	// A bare "." or ".." is a relative specifier naming the current or
+	// parent directory, not a package name to look up in node_modules.
 	if specifier == "." || specifier == ".." ||
 		strings.HasPrefix(specifier, "./") || strings.HasPrefix(specifier, "../") {
 		return existingJSFile(filepath.Join(filepath.Dir(fromFile), specifier))
@@ -566,10 +681,20 @@ func (l *cjsLoader) resolveFile(specifier, fromFile string) (string, error) {
 	if strings.HasPrefix(specifier, "/") || filepath.IsAbs(specifier) {
 		return existingJSFile(specifier)
 	}
+	if strings.HasPrefix(specifier, "#") {
+		return resolvePackageImport(specifier, fromFile)
+	}
 
 	pkgName, subpath := splitPackageSpecifier(specifier)
 	pkgDir, err := findPackageDir(filepath.Dir(fromFile), pkgName)
 	if err != nil {
+		// A package referring to itself by its own name (Node's
+		// "self-reference" resolution through its own exports map).
+		if own, oerr := findOwnerPackageDir(fromFile); oerr == nil {
+			if pkg, perr := readPackageJSONName(own); perr == nil && pkg == pkgName {
+				return resolvePackageEntry(own, subpath, exportsConditionRequire)
+			}
+		}
 		return "", err
 	}
 	return resolvePackageEntry(pkgDir, subpath, exportsConditionRequire)
@@ -579,55 +704,97 @@ func existingJSFile(target string) (string, error) {
 	candidates := []string{
 		target,
 		target + ".js",
-		target + ".cjs",
-		// Same real Node require() extension order (.js/.json/.node) as
-		// nodemodules.go's own tryExistingFile - see that function's
-		// comment for the real package (core-js-compat/data.json) that
-		// found this gap. This path handles the relative/absolute
-		// require() case; tryExistingFile handles the bare-subpath one -
-		// kept as two separate lists (this file predates that one and
-		// has its own .cjs entry tryExistingFile doesn't) rather than
-		// unifying them, so fixing one doesn't risk silently changing
-		// the other's already-verified behavior.
 		target + ".json",
-		filepath.Join(target, "index.js"),
-		filepath.Join(target, "index.cjs"),
-		filepath.Join(target, "index.json"),
+		target + ".node",
+		target + ".cjs",
 	}
 	for _, c := range candidates {
 		info, err := os.Stat(c)
 		if err == nil && !info.IsDir() {
-			abs, err := filepath.Abs(c)
-			if err != nil {
-				return c, nil
+			return canonicalPath(c)
+		}
+	}
+	// A directory: its package.json "main", then index.*.
+	if info, err := os.Stat(target); err == nil && info.IsDir() {
+		if pkg, err := readPackageJSON(target); err == nil {
+			if main := stringField(pkg.Main); main != "" {
+				if found, err := existingJSFileNoDir(filepath.Join(target, main)); err == nil {
+					return found, nil
+				}
+				if found, err := existingJSFileNoDir(filepath.Join(target, main, "index")); err == nil {
+					return found, nil
+				}
 			}
-			return abs, nil
+		}
+		if found, err := existingJSFileNoDir(filepath.Join(target, "index")); err == nil {
+			return found, nil
+		}
+	}
+	return "", fmt.Errorf("not found: %s", target)
+}
+
+func existingJSFileNoDir(target string) (string, error) {
+	for _, c := range []string{target, target + ".js", target + ".json", target + ".node", target + ".cjs"} {
+		info, err := os.Stat(c)
+		if err == nil && !info.IsDir() {
+			return canonicalPath(c)
 		}
 	}
 	return "", fmt.Errorf("not found: %s", target)
 }
 
 // patchCJSSource applies small source transforms for known third-party CJS quirks.
-//
-// Used to also carry patchCJSSatisfiesKeyword, a blanket regex rewrite
-// working around paserati treating `satisfies` as a fully reserved word
-// (it renamed any `const satisfies = ...`/`satisfies(...)` it found to
-// `satisfiesFn`, everywhere, unconditionally). Deleted 2026-09-01:
-// paserati#164 fixed `const`/`let`/`var satisfies` as a plain identifier
-// (verified directly against a plain paserati build, not through this
-// host — the same regex, run unconditionally on every CJS file, was
-// itself producing false-positive-looking breakage in code that legally
-// declares a variable named `satisfies`, since it renamed the
-// declaration but not every reference to it). Confirmed safe to remove
-// outright via the full scoreboard and all three `pi` invocations,
-// unchanged. `satisfies` as a function/arrow *parameter* name is still
-// genuinely broken upstream (paserati#164 comment thread), but nothing
-// in this host's own CJS/ESM sources hits that shape, so there's
-// nothing left here to patch around.
 func patchCJSSource(source, filename string) string {
 	source = patchCJSClassSelfInstanceOf(source, filename)
 	source = patchCJSClassStaticAccess(source, filename)
+	source = patchCJSJSDocImports(source)
 	return source
+}
+
+// patchCJSJSDocImports respells `@import` inside /** */ comments as
+// `@Import` (same length, so positions are unchanged). paserati turns a
+// JSDoc @import tag into a type-only import declaration, which its Script
+// goal check then rejects as "Cannot use import statement outside a
+// module" (nooga/paserati#736); eslint's CommonJS sources use the tag
+// throughout.
+func patchCJSJSDocImports(source string) string {
+	if !strings.Contains(source, "@import") {
+		return source
+	}
+	b := []byte(source)
+	n := len(b)
+	for i := 0; i < n; i++ {
+		switch c := b[i]; {
+		case c == '"' || c == '\'' || c == '`':
+			// Skip a string or (flat) template literal.
+			for i++; i < n && b[i] != c; i++ {
+				if b[i] == '\\' {
+					i++
+				} else if b[i] == '\n' && c != '`' {
+					break
+				}
+			}
+		case c == '/' && i+1 < n && b[i+1] == '/':
+			for i < n && b[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < n && b[i+1] == '*':
+			end := strings.Index(source[i+2:], "*/")
+			if end < 0 {
+				return string(b)
+			}
+			end += i + 2
+			if b[i+2] == '*' {
+				for j := i; j+7 <= end; j++ {
+					if source[j:j+7] == "@import" {
+						b[j+1] = 'I'
+					}
+				}
+			}
+			i = end + 1
+		}
+	}
+	return string(b)
 }
 
 // patchCJSClassSelfInstanceOf rewrites `instanceof ClassName` self-checks to use
@@ -658,4 +825,60 @@ func patchCJSClassStaticAccess(source, filename string) string {
 	source = strings.ReplaceAll(source, "__ASSIGN_DIR_YAML__", "Directives.defaultYaml =")
 	source = strings.ReplaceAll(source, "__ASSIGN_DIR_TAGS__", "Directives.defaultTags =")
 	return source
+}
+
+// resolvePackageImport resolves a "#name" specifier through the owning
+// package.json's "imports" map, for require().
+func resolvePackageImport(specifier, fromFile string) (string, error) {
+	pkgDir, err := findOwnerPackageDir(fromFile)
+	if err != nil {
+		return "", err
+	}
+	pkg, err := readPackageJSON(pkgDir)
+	if err != nil {
+		return "", err
+	}
+	entry, ok, err := entryFromImports(pkg.Imports, specifier)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("import %q not defined in %s", specifier, pkgDir)
+	}
+	if !strings.HasPrefix(entry, "./") {
+		// A bare target names another package.
+		pkgName, subpath := splitPackageSpecifier(entry)
+		dep, err := findPackageDir(filepath.Dir(fromFile), pkgName)
+		if err != nil {
+			return "", err
+		}
+		return resolvePackageEntry(dep, subpath, exportsConditionRequire)
+	}
+	return resolveRelativeEntry(pkgDir, entry)
+}
+
+// readPackageJSONName is the "name" field of dir's package.json.
+func readPackageJSONName(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return "", err
+	}
+	var pkg struct {
+		Name json.RawMessage `json:"name"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return "", err
+	}
+	return stringField(pkg.Name), nil
+}
+
+// packageJSONType is the "type" field of a package.json's content.
+func packageJSONType(data []byte) string {
+	var pkg struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return ""
+	}
+	return stringField(pkg.Type)
 }

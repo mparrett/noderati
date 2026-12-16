@@ -51,6 +51,14 @@ type asyncContextRuntime struct {
 	// dispatch is the shim's hook dispatcher: (event, asyncId, type,
 	// triggerAsyncId, resource).
 	dispatch vm.Value
+	// microtasksFirst makes the next RunNextTicks drain microtasks first:
+	// set for an ES module entry, whose evaluation Node runs as a promise
+	// job, so its microtasks settle before its nextTicks run.
+	microtasksFirst atomic.Bool
+	// sweepForced makes the next loop turn clear native exports leaked
+	// into globals by the entry module's own imports (see
+	// native_export_globals.go).
+	sweepForced atomic.Bool
 }
 
 func (r *asyncContextRuntime) WaitForIdleProgress() {
@@ -59,10 +67,17 @@ func (r *asyncContextRuntime) WaitForIdleProgress() {
 	r.AsyncRuntime.WaitForIdleProgress()
 }
 
+// WaitForExternalOp parks until work arrives. paserati's own version
+// waits on its condition variable without first checking, under the
+// lock, whether a host goroutine already queued work, so a nextTick
+// scheduled between the loop's last check and the wait is lost and the
+// loop sleeps until some unrelated operation ends (nooga/paserati#746).
+// WaitForIdleProgress makes that check, and also counts pending
+// external operations as work worth waiting for.
 func (r *asyncContextRuntime) WaitForExternalOp() {
 	r.parked.Store(true)
 	defer r.parked.Store(false)
-	r.AsyncRuntime.WaitForExternalOp()
+	r.AsyncRuntime.WaitForIdleProgress()
 }
 
 func (r *asyncContextRuntime) wrap(kind string, cb func()) func() {
@@ -126,6 +141,55 @@ func (r *asyncContextRuntime) resourceOf(f *asyncFrame) vm.Value {
 func (r *asyncContextRuntime) ScheduleMicrotask(cb func()) {
 	r.AsyncRuntime.ScheduleMicrotask(r.wrap("PROMISE", cb))
 }
+
+// RunUntilIdle drains the microtask queue to empty, including microtasks
+// queued while it runs. paserati's runtime runs one snapshot per call and
+// its loop runs process.nextTick callbacks between calls, so a tick queued
+// in a promise callback ran ahead of the rest of the promise chain; Node
+// (processTicksAndRejections) runs ticks only once microtasks are drained.
+// The batch cap returns control so a cancelled VM can stop a job that
+// keeps queueing jobs.
+func (r *asyncContextRuntime) RunUntilIdle() bool {
+	ran := false
+	for i := 0; i < 10000 && r.AsyncRuntime.RunUntilIdle(); i++ {
+		ran = true
+	}
+	return ran
+}
+
+// RunNextTicks runs the nextTick queue, after the microtask queue when
+// microtasksFirst is set.
+func (r *asyncContextRuntime) RunNextTicks() bool {
+	if r.sweepForced.Swap(false) {
+		sweepNativeExportGlobals(r.vmInst, true)
+	}
+	if r.microtasksFirst.Swap(false) && r.RunUntilIdle() {
+		return true
+	}
+	return r.AsyncRuntime.RunNextTicks()
+}
+
+// PrepareESMEntry is called before running an ES module as the program's
+// entry point: like Node, its microtasks run before its nextTicks.
+func PrepareESMEntry(p *driver.Paserati) {
+	if r, ok := p.GetVM().GetAsyncRuntime().(*asyncContextRuntime); ok {
+		r.microtasksFirst.Store(true)
+		r.sweepForced.Store(true)
+	}
+}
+
+// A loop turn that runs timers or immediates may follow an import() that
+// loaded modules; clear any native exports that leaked into globals.
+func (r *asyncContextRuntime) RunMacrotasks() bool {
+	sweepNativeExportGlobals(r.vmInst, false)
+	return r.AsyncRuntime.RunMacrotasks()
+}
+
+func (r *asyncContextRuntime) RunDueTimers() bool {
+	sweepNativeExportGlobals(r.vmInst, false)
+	return r.AsyncRuntime.RunDueTimers()
+}
+
 func (r *asyncContextRuntime) ScheduleNextTick(cb func()) {
 	r.AsyncRuntime.ScheduleNextTick(r.wrap("TickObject", cb))
 }

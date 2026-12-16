@@ -8,14 +8,14 @@ func TestWorkerThreadsRealWorkerMatchesNode(t *testing.T) {
 	got := runScriptString(t, `import { Worker, isMainThread, threadId, SHARE_ENV, threadName, isInternalThread, setEnvironmentData } from "node:worker_threads";
 const out = [isMainThread, threadId, typeof SHARE_ENV, String(SHARE_ENV), threadName, isInternalThread];
 setEnvironmentData("k", [1, 2]);
-const w = new Worker(` + "`" + `
+const w = new Worker(`+"`"+`
   const wt = require("worker_threads");
   wt.parentPort.postMessage([wt.isMainThread, wt.threadId > 0, wt.workerData, wt.getEnvironmentData("k"), wt.threadName, process.env.ZZ, process.argv.slice(2)]);
   wt.parentPort.on("message", (m) => {
     if (m === "throw") throw new TypeError("boom");
     wt.parentPort.postMessage({ echo: m, map: new Map([[1, 2]]), date: new Date(0), u8: Buffer.from("hi") });
   });
-` + "`" + `, { eval: true, workerData: { a: [1, { b: 2 }] }, env: { ZZ: "zz" }, argv: ["x", 1], name: "nm" });
+`+"`"+`, { eval: true, workerData: { a: [1, { b: 2 }] }, env: { ZZ: "zz" }, argv: ["x", 1], name: "nm" });
 const events = [];
 const done = new Promise((resolve) => {
   w.on("online", () => events.push("online"));
@@ -66,13 +66,13 @@ const got = [];
 process.on("workerMessage", (v, src) => got.push(["workerMessage", v, src > 0]));
 const bc = new BroadcastChannel("chan");
 const bcDone = new Promise((r) => { bc.onmessage = (e) => { got.push(["main bc", e.data]); bc.close(); r(); }; });
-const w = new Worker(` + "`" + `
+const w = new Worker(`+"`"+`
   const { parentPort, threadId, postMessageToThread } = require("worker_threads");
   const bc = new BroadcastChannel("chan");
   bc.onmessage = (e) => { bc.postMessage("pong-" + e.data); bc.close(); };
   postMessageToThread(0, { from: "worker" }).then(() => parentPort.postMessage("ready"));
   setTimeout(() => Promise.reject(new RangeError("late")), 30);
-` + "`" + `, { eval: true });
+`+"`"+`, { eval: true });
 const exited = new Promise((r) => {
   w.on("message", (m) => { got.push(["msg", m]); bc.postMessage("ping"); });
   w.on("error", (e) => got.push(["error", e.constructor.name, e.message]));
@@ -95,6 +95,45 @@ JSON.stringify(out)
 `)
 	want := `["function","BroadcastChannel MessageChannel MessagePort SHARE_ENV Worker getEnvironmentData isInternalThread isMainThread isMarkedAsUntransferable locks markAsUncloneable markAsUntransferable moveMessagePortToContext parentPort postMessageToThread receiveMessageOnPort resourceLimits setEnvironmentData threadId threadName workerData",1,null,true,false,"ERR_WORKER_PATH","TypeError",[["workerMessage",{"from":"worker"},true],["msg","ready"],["main bc","pong-ping"],["error","RangeError","late"],["exit",1]],[1,1,"r","shared"],["a:r:exclusive","c:null","a-done","b:shared"],42,"ERR_WORKER_MESSAGING_FAILED"]`
 	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A worker's process.env values are primitive strings, also when the
+// parent is an ES module (they used to arrive as String objects there,
+// which path.resolve rightly rejects).
+func TestWorkerEnvValuesArePrimitiveStrings(t *testing.T) {
+	got := runScriptString(t, `
+import { Worker } from "node:worker_threads";
+const w = new Worker("require('worker_threads').parentPort.postMessage([typeof process.env.HOME, typeof process.env.ZZ, require('path').join(process.env.ZZ, 'x')])", { eval: true, env: { HOME: "/h", ZZ: "zz" } });
+let m;
+w.on("message", (v) => { m = v; });
+await new Promise((r) => w.on("exit", r));
+JSON.stringify(m)
+`)
+	if want := `["string","string","zz/x"]`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// An error a worker throws reaches the parent's 'error' event as itself,
+// class included: a syntax error in the worker's source and a thrown
+// SyntaxError both arrive as SyntaxError, as in Node.
+func TestWorkerErrorKeepsItsClass(t *testing.T) {
+	got := runScriptString(t, `
+		import { Worker } from "node:worker_threads";
+		const out = [];
+		for (const src of ["throw new SyntaxError('x')", "abc)", "throw new RangeError('r')"]) {
+			const w = new Worker(src, { eval: true });
+			const errored = new Promise((resolve) => w.on("error", resolve));
+			const exited = new Promise((resolve) => w.on("exit", resolve));
+			const e = await errored;
+			out.push(e.constructor.name + " " + e.name + " " + (e instanceof Error));
+			await exited;
+		}
+		out.join(" | ")
+	`)
+	if want := "SyntaxError SyntaxError true | SyntaxError SyntaxError true | RangeError RangeError true"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }

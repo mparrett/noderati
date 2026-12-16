@@ -399,27 +399,65 @@ first). It prints per-module coverage and every missing name.
 | 2026-10-22 | `0486f31` | 793/1310 (60.5%) | net/tls/https servers, Unix sockets, dns resolver API, `node:dgram`; `new net.Socket()` no longer dials |
 | 2026-10-22 | `36f8228` | 922/1310 (70.4%) | real `worker_threads.Worker`; Brotli/Zstd; perf_hooks, async_hooks, v8, vm complete |
 | 2026-10-22 | `261af01` | 1004/1310 (76.6%) | crypto complete (ciphers, KDFs, keys, sign/verify, X509) and Web Crypto |
+| 2026-12-16 | `d8bca1c` | 1272/1310 (97.1%) | merged the process/module/small-modules branch (see below) |
+| 2026-12-16 | `dff2498` | 1288/1310 (98.3%) | `ChildProcess`, buffer `File`/`resolveObjectURL`, Node-shaped `EventEmitter`, `node:path` is Node's lib/path.js |
 
 The per-module gap lists in sections 1-4 above predate these merges; the
 report script is the current source of truth.
 
-### Not merged yet
+### Merged in wave 1 (2026-12-16)
 
-Branch `worktree-agent-a77b21f1fc0efd6b9` (process, module system, small
-modules) is unfinished. Its last commit is a WIP. It moves the CommonJS
-loader into `node:module`, adds `require(esm)`, subpath-builtin `require`,
-`import.meta.dirname`/`filename`/`resolve`, most missing `process`
-members and exit/beforeExit events, and the missing modules (`sys`,
-`punycode`, `trace_events`, `inspector`, `sea`, `domain`, `cluster`,
-`node:test`, `wasi`, `repl`). Finish it, then merge; expect conflicts in
-`cjs.go`/`lazy_jsmodule.go` with the stream merge.
+Branch `worktree-agent-a77b21f1fc0efd6b9` is merged: the CommonJS loader
+lives in `node:module` (`require(esm)`, subpath-builtin `require`,
+`import.meta.dirname`/`filename`/`resolve`), the missing `process` members
+and exit/beforeExit events, and `sys`, `punycode`, `trace_events`,
+`inspector`, `sea`, `domain`, `cluster`, `node:test`, `wasi`, `repl`. The
+global `URL` is now that branch's WHATWG implementation over
+`nlnwa/whatwg-url`, which fixed every `URL` issue listed below under the
+old paserati `URL`. Follow-up fixes in the same PR:
+
+- `process.exit` in a worker stops only that thread again (the merge had
+  lost it); `beforeExit` no longer loops forever when a listener logs.
+- `process.nextTick` runs after the microtask queue drains, and an ES
+  module entry runs its microtasks before its first ticks, as in Node.
+- `EventEmitter.prototype` has Node's shape (enumerable methods, the
+  `_events`/`_eventsCount`/`_maxListeners` slots); `node:domain` patches
+  `EventEmitter.init`.
+- `child_process.ChildProcess` is a real class (unspawned children,
+  `spawn(options)`); spawned children are instances and carry
+  `spawnargs`/`connected`.
+- `node:path` is Node's own lib/path.js; the hot posix functions call Go
+  ports of the same code. `path.win32` used to be wrong on drive-relative
+  and UNC paths and could panic.
+- `process.exitCode`, `hrtime`, `cpuUsage`, `kill` and `umask` validate
+  arguments like Node; stdio `isTTY` is absent off a terminal.
+- `escape`/`unescape` globals; JSDoc `@import` in CommonJS sources no
+  longer breaks `require` (paserati#736).
+- Worker env values arrive as primitive strings.
+- `http.Server.listen(port, host)` binds `dns.lookup`'s first address
+  (`localhost` is `::1` on macOS).
+
+Still missing by name: `node:sqlite`, the `WebSocket` global,
+`http2.Http2ServerRequest`/`Http2ServerResponse`, a `domain` slot on
+Go-built emitters (`http.Server`, spawned children), and real stream
+instances for `process.stdin`/`stdout` (they are emitters with a write
+method, so `pipe`, the iterator helpers and the `writable*` state are
+absent). `stream`'s inherited `EventEmitter` statics exist but a for-in
+over the module misses them (paserati#741).
 
 ### Known open issues
 
-- `process.on("exit")` never fires on normal exit (fixed on the unmerged
-  branch above).
-- `process.nextTick` queued inside a promise callback runs before the rest
-  of the microtask queue (noderati's scheduler, not paserati).
+- `process.env` keeps whatever is assigned (`process.env.N = 5` stays a
+  number); Node coerces to strings. Fixing it needs an exotic object, and
+  Go code reads `process.env` as a plain object.
+- gzip/deflate output is valid but not byte-identical to Node's (Go's
+  `compress/flate` instead of zlib); fixed by the zlib-faithful deflate
+  port in nooga/noderati#9.
+- `module.stripTypeScriptTypes` (strip mode) is a pure-Go TypeScript
+  skimmer that reproduces Node 26's amaro/swc output byte for byte (334
+  Node-captured cases, 10998/11017 TypeScript corpus files). Syntax-error
+  messages differ from swc's (the code matches), and some invalid code
+  swc tolerates is rejected.
 - Loading `node:stream` costs ~40-60 ms (was ~9 ms); `util.inspect` ~10 ms
   on first use.
 - Web Crypto lacks ML-DSA, ML-KEM, ChaCha20-Poly1305, Ed448/X448, AES-OCB,
@@ -433,17 +471,13 @@ members and exit/beforeExit events, and the missing modules (`sys`,
 
 Found since the inventory, not visible to a name-only probe:
 
-- `util.inspect` coerces to string: objects print `[object Object]`,
-  `Map` prints `<unknown type 22>`. `console.log` of objects and
-  `util.format('%o')` depend on it.
+- (fixed) `util.inspect` of objects and `Map`s now matches Node.
 - paserati: `JSON.stringify` never uses exponent notation
   (`JSON.stringify(1.5e-36)` prints 36 zeros, `JSON.stringify(1e21)`
   prints 22 digits).
-- paserati `URL`: no IDNA (`例え.jp` isn't punycoded), no IPv4 number
-  parsing (`0x7f.1`), `blob:` URLs get a `null` origin, invalid-URL errors
-  lack `code: 'ERR_INVALID_URL'`, non-ASCII in the query isn't
-  percent-encoded, `%7e` gets decoded to `~`, and `..` pops a `file:`
-  URL's Windows drive letter.
+- (fixed by the merged WHATWG `URL`) the paserati `URL` problems: IDNA,
+  IPv4 number parsing, `blob:` origins, `ERR_INVALID_URL`, query
+  percent-encoding, `%7e`, `file:` drive letters.
 
 ### paserati bugs found while filling gaps
 
@@ -451,9 +485,23 @@ Each is a one-line repro; noderati works around most of them.
 
 - `instanceof` ignores `Symbol.hasInstance` (hit by four areas; makes
   `duplex instanceof Writable` false).
-- A subclass inherits a parent `name` set via `defineProperty`:
-  `class P{}; Object.defineProperty(P,"name",{value:"Z"}); class R extends P{}; R.name`
-  is `"Z"`.
+- A subclass reports the parent's `name` and `length` once
+  `Object.defineProperty` was used on the parent at all (paserati#742;
+  every `class X extends EventEmitter` is named "EventEmitter").
+- `WaitForExternalOp` can lose a wakeup from a host goroutine and leave
+  the loop parked with work queued (paserati#746; noderati waits through
+  `WaitForIdleProgress` instead).
+- Importing a native (`DeclareModule`) module copies all its exports,
+  `default` included, into the global scope under bare names
+  (paserati#747): `typeof fchown` was "function" and Node's test/common
+  leaked-globals check failed every test once `exit` fired. noderati
+  clears those slots (internal/host/native_export_globals.go) and runs an
+  ES module entry through the module loader, since a session module's
+  top-level declarations are global too.
+- `error.stack`'s header is fixed when the error is constructed, so a
+  subclass that sets `this.name` in its constructor prints the base name;
+  V8 formats it lazily (paserati#750, from paserati db3ccac4;
+  `TestInspectMatchesNode/ErrorHeader` fails until it is fixed).
 - `Error.captureStackTrace`/`error.stack` lack the `Name: message` first
   line; `return f()` drops the caller's frame.
 - `for (const {0:k,1:v} of new Map([[1,2]]))` binds `k=false`.
@@ -466,7 +514,7 @@ Each is a one-line repro; noderati works around most of them.
 - Methods get a `prototype` own property.
 - `AggregateError#errors` is enumerable.
 - A lone surrogate in a string literal doesn't match `/[\ud800-\udbff]/`.
-- for-in on a function skips inherited properties.
+- for-in on a function skips inherited properties (paserati#741).
 - Throwing in a `for await` body reaches `catch` before the async
   generator's `finally` runs.
 - `JSON.stringify(await rs.getReader().read())` is `{}`.
@@ -480,3 +528,12 @@ Each is a one-line repro; noderati works around most of them.
   `vm/vm.go:9479`).
 - `JSON.stringify` never uses exponent notation (listed above), and the
   `URL` issues listed above.
+- JSDoc `/** @import ... */` in a Script-goal (CommonJS) file is a
+  SyntaxError (paserati#736; worked around in the CJS loader). It broke
+  `require("eslint")`.
+- In a `.js` file, a subclass method's `this.x = ...` turns into a real
+  `x = undefined` field that wipes the base class's field (paserati#737).
+  This breaks typescript-eslint's scope manager, so the eslint probe fails.
+- Inside the `worker_threads` shim, `String(v)` returned a `String`
+  object when the entry was an ES module; not yet reduced to a standalone
+  repro (worked around).

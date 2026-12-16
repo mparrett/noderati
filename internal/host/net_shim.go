@@ -1269,6 +1269,7 @@ globalThis.__noderatiNetInternals = {
   ERR_INVALID_ARG_VALUE, validateString, validateFunction, validateBoolean, validateNumber, validateInt32,
   validateAbortSignal, abortError, kOwner, normalizedArgsSymbol, normalizeArgs, onconnection, describe,
 };
+Object.defineProperty(globalThis, "__noderatiNetInternals", { enumerable: false });
 
 export {
   connect, createConnection, createServer, Socket, Stream, Server, BlockList, SocketAddress,
