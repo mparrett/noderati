@@ -590,8 +590,11 @@ func (s *tsStrip) parseSpecifiers() {
 			switch {
 			case tIs(p, ","), tIs(p, "}"):
 			case tIsW(p, "as"):
+				// `type as` and `type as as x` import `as` type-only;
+				// `type as x` and `type as as` rename `type`.
 				p2 := s.peek2()
-				typeOnly = tIs(p2, ",") || tIs(p2, "}") || tIsW(p2, "as")
+				typeOnly = tIs(p2, ",") || tIs(p2, "}") ||
+					tIsW(p2, "as") && s.lexAt(p2.end).kind == tkIdent
 			case p.kind == tkIdent || p.kind == tkString:
 				typeOnly = true
 			}
