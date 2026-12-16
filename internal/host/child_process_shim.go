@@ -2,6 +2,7 @@ package host
 
 const childProcessShim = `import { Buffer } from "node:buffer";
 import { promisify } from "node:util";
+import EventEmitter from "node:events";
 
 // Argument handling, shell expansion, and the exec/execFile family follow
 // Node's own lib/child_process.js; the process work is Go
@@ -50,9 +51,78 @@ function normalizeSpawnArguments(file, args, options) {
   return { file, args: args.map(String), options };
 }
 
+// ChildProcess is Node's class: new ChildProcess() is an unspawned child
+// whose spawn(options) takes the internal option shape (file, args with
+// argv0 first, envPairs, stdio). Children from spawn/fork/exec are
+// instances too; the process plumbing is Go's (__noderatiSpawn fills in
+// the object it is given).
+export class ChildProcess extends EventEmitter {
+  constructor() {
+    super();
+    this._closesNeeded = 1;
+    this._closesGot = 0;
+    this.connected = false;
+    this.signalCode = null;
+    this.exitCode = null;
+    this.killed = false;
+    this.spawnfile = null;
+    this._handle = null;
+  }
+  spawn(options) {
+    if (options === null || typeof options !== "object") throw invalidArgType("options", "of type object", options);
+    if (typeof options.file !== "string") {
+      const err = new TypeError('The "options.file" property must be of type string.' + receivedOf(options.file));
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const args = options.args === undefined ? [] : options.args;
+    if (!Array.isArray(args)) {
+      const err = new TypeError('The "options.args" property must be an instance of Array.' + receivedOf(args));
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const opts = { cwd: options.cwd, detached: options.detached, stdio: options.stdio, windowsHide: options.windowsHide };
+    if (options.envPairs !== undefined) {
+      if (!Array.isArray(options.envPairs)) {
+        const err = new TypeError('The "options.envPairs" property must be an instance of Array.' + receivedOf(options.envPairs));
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      opts.env = {};
+      for (const pair of options.envPairs) {
+        const s = String(pair), eq = s.indexOf("=");
+        if (eq > 0) opts.env[s.slice(0, eq)] = s.slice(eq + 1);
+      }
+    }
+    this.spawnfile = options.file;
+    globalThis.__noderatiSpawn(options.file, args.slice(1).map(String), opts, this);
+    this.spawnargs = args.map(String);
+    this._handle = this.pid === undefined ? null : { pid: this.pid };
+    return 0;
+  }
+  // Only reached on a child that was never spawned (a spawned one has
+  // its own kill/ref/unref).
+  kill() { return false; }
+  ref() {}
+  unref() {}
+  [Symbol.dispose]() { if (!this.killed) this.kill(); }
+}
+
+// paserati#742: a subclass of a class that had defineProperty used on it
+// reports the parent's name and length.
+Object.defineProperty(ChildProcess, "name", { value: "ChildProcess", configurable: true });
+Object.defineProperty(ChildProcess, "length", { value: 0, configurable: true });
+
+function asChildProcess(child) {
+  if (child && typeof child === "object" && Object.getPrototypeOf(child) !== ChildProcess.prototype) {
+    Object.setPrototypeOf(child, ChildProcess.prototype);
+  }
+  return child;
+}
+
 export function spawn(file, args, options) {
   const n = normalizeSpawnArguments(file, args, options);
-  return globalThis.__noderatiSpawn(n.file, n.args, n.options);
+  return asChildProcess(globalThis.__noderatiSpawn(n.file, n.args, n.options));
 }
 
 function errnoException(code, errno, syscall) {
@@ -293,10 +363,10 @@ export function fork(modulePath, args, options) {
     throw err;
   }
   const argv = [...execArgv, modulePath, ...args.map(String)];
-  return globalThis.__noderatiFork(execPath, argv, options);
+  return asChildProcess(globalThis.__noderatiFork(execPath, argv, options));
 }
 
-export default { spawn, spawnSync, fork, exec, execSync, execFile, execFileSync };
+export default { ChildProcess, spawn, spawnSync, fork, exec, execSync, execFile, execFileSync };
 `
 
 func declareChildProcess() {

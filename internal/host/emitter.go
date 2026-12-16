@@ -7,7 +7,12 @@ import (
 )
 
 func newEventEmitterObject(vmInst *vm.VM) *vm.PlainObject {
-	obj := vm.NewObject(vmInst.ObjectPrototype).AsPlainObject()
+	return installEventEmitterOn(vmInst, vm.NewObject(vmInst.ObjectPrototype).AsPlainObject())
+}
+
+// installEventEmitterOn gives obj noderati's Go emitter methods and an
+// empty _events table, returning obj.
+func installEventEmitterOn(vmInst *vm.VM, obj *vm.PlainObject) *vm.PlainObject {
 	eventsTable := vm.NewObject(vmInst.ObjectPrototype).AsPlainObject()
 	obj.SetOwn("_events", vm.NewValueFromPlainObject(eventsTable))
 
