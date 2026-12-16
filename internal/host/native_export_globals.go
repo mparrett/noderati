@@ -18,10 +18,11 @@ import (
 // leaked-globals check at exit) failed every test.
 //
 // Import bindings don't read those slots: they are bound when the module
-// links. So noderati empties any global slot that still holds exactly the
-// value a loaded native module exports under that name, unless the name is
-// a real own property of globalThis. A script's own global (vm.runInThisContext
-// "var x") is left alone unless it holds that very export value.
+// links. So noderati empties any global slot that still holds the value a
+// loaded native module exports under that name, unless the name is a real
+// own property of globalThis or one of the engine's own globals. A
+// script's own global (vm.runInThisContext "var x") is left alone unless
+// it holds that very export value.
 
 type nativeExportSweeper struct {
 	p    *driver.Paserati
@@ -94,27 +95,33 @@ func (s *nativeExportSweeper) sweep(force bool) {
 					continue
 				}
 			}
-			if cur, ok := heap.Get(idx); ok && (cur.Is(val) || isNative(cur)) {
+			if cur, ok := heap.Get(idx); ok && (cur.Is(val) || isLeakedNative(cur, name)) {
 				heap.Delete(idx)
 			}
 		}
 	}
 }
 
-// isNative reports a Go-implemented function. A native module builds a
-// separate set of exports for each realm that loads it, and paserati may
-// leave another realm's copy in the global heap (named after the export,
-// or paserati's generic "native_function"), so identity with this realm's
-// export is not enough. Only export names of loaded native modules are
-// checked, never the engine's own globals or real properties of
-// globalThis, and a program cannot make a native function of its own, so
-// one in such a slot is a leak.
-func isNative(v vm.Value) bool {
+// isLeakedNative reports a Go-implemented function named after the
+// export, or with paserati's generic name for a Go function bound by a
+// module builder ("native_function"). A native module builds a separate
+// set of exports for each realm that loads it, and paserati may leave
+// another realm's copy in the global heap, so identity with this realm's
+// export is not enough. The name check keeps the rule from matching an
+// unrelated native value that happens to occupy the slot.
+func isLeakedNative(v vm.Value, name string) bool {
+	var fname string
 	switch v.Type() {
-	case vm.TypeNativeFunction, vm.TypeNativeFunctionWithProps, vm.TypeAsyncNativeFunction:
-		return true
+	case vm.TypeNativeFunction:
+		fname = v.AsNativeFunction().Name
+	case vm.TypeNativeFunctionWithProps:
+		fname = v.AsNativeFunctionWithProps().Name
+	case vm.TypeAsyncNativeFunction:
+		fname = v.AsAsyncNativeFunction().Name
+	default:
+		return false
 	}
-	return false
+	return fname == name || fname == "native_function"
 }
 
 // nodeEnumerableGlobals are the globals `for (k in globalThis)` lists in
