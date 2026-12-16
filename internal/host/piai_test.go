@@ -105,7 +105,9 @@ func TestPiAgentCoreReal(t *testing.T) {
 	p.SetSkipTypeCheck(true)
 
 	val, errs := p.RunCode(`
-		import { Agent, uuidv7 } from "@earendil-works/pi-agent-core";
+		// pi-agent-core 1.4 stopped re-exporting uuidv7; it lives in pi-ai.
+		import { Agent } from "@earendil-works/pi-agent-core";
+		import { uuidv7 } from "@earendil-works/pi-ai";
 		typeof Agent === "function" && typeof uuidv7() === "string" ? "ok" : "no"
 	`, driver.RunOptions{})
 	if len(errs) > 0 {
