@@ -363,3 +363,19 @@ func TestBufferComparisonAndSearchMatchNode(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+// buffer.File is the File global and buffer.resolveObjectURL resolves
+// URL.createObjectURL's blob: URLs the way Node does (fragment and query
+// ignored, revoked or malformed URLs give undefined). Expected output
+// from real Node v26.
+func TestBufferFileAndResolveObjectURL(t *testing.T) {
+	got, _ := runCJSFiles(t, map[string]string{"main.cjs": `
+const b = require("buffer"); const u = URL.createObjectURL(new Blob(["hi"])); const r = b.resolveObjectURL(u);
+const out = [r instanceof Blob, r.size, b.resolveObjectURL("x"), b.resolveObjectURL("blob:nodedata:nope"), b.resolveObjectURL(u + "#frag").size, b.resolveObjectURL(u + "?q").size, b.resolveObjectURL()];
+URL.revokeObjectURL(u); out.push(b.resolveObjectURL(u), b.File === File, typeof b.resolveObjectURL, new b.File(["ab"], "f.txt").name);
+module.exports = JSON.stringify(out);
+`}, "main.cjs")
+	if want := `[true,2,null,null,2,2,null,null,true,"function","f.txt"]`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

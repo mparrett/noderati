@@ -322,8 +322,15 @@ function randomUUID() {
   const h = hex.map((b) => b.toString(16).padStart(2, "0")).join("");
   return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
 }
+// buffer.resolveObjectURL, as Node's: the URL's pathname must be
+// "nodedata:<id>"; anything else (or an invalid URL) is undefined.
 function resolveObjectURL(url) {
-  return blobURLs.get(String(url));
+  url = ` + "`${url}`" + `;
+  let parsed;
+  try { parsed = new URL(url); } catch { return undefined; }
+  const split = parsed.pathname.split(":");
+  if (split.length !== 2 || split[0] !== "nodedata") return undefined;
+  return blobURLs.get("blob:nodedata:" + split[1]);
 }
 
 export { URL, URLSearchParams, resolveObjectURL };
