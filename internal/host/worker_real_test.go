@@ -115,3 +115,25 @@ JSON.stringify(m)
 		t.Errorf("got %s, want %s", got, want)
 	}
 }
+
+// An error a worker throws reaches the parent's 'error' event as itself,
+// class included: a syntax error in the worker's source and a thrown
+// SyntaxError both arrive as SyntaxError, as in Node.
+func TestWorkerErrorKeepsItsClass(t *testing.T) {
+	got := runScriptString(t, `
+		import { Worker } from "node:worker_threads";
+		const out = [];
+		for (const src of ["throw new SyntaxError('x')", "abc)", "throw new RangeError('r')"]) {
+			const w = new Worker(src, { eval: true });
+			const errored = new Promise((resolve) => w.on("error", resolve));
+			const exited = new Promise((resolve) => w.on("exit", resolve));
+			const e = await errored;
+			out.push(e.constructor.name + " " + e.name + " " + (e instanceof Error));
+			await exited;
+		}
+		out.join(" | ")
+	`)
+	if want := "SyntaxError SyntaxError true | SyntaxError SyntaxError true | RangeError RangeError true"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

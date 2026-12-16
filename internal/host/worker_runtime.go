@@ -414,6 +414,13 @@ func mustCwd() string {
 // thrownValue recovers the JS value behind an error RunCode/RunCJS
 // reported, building a real Error for compile errors.
 func thrownValue(vmInst *vm.VM, perr perrors.PaseratiError) vm.Value {
+	// RunCJS reports what the module threw (a *moduleThrow) with the
+	// value itself attached; its message is only an inspected copy.
+	if ex, ok := perr.(vm.ExceptionError); ok {
+		if v := ex.GetExceptionValue(); v.Type() != vm.TypeUndefined {
+			return v
+		}
+	}
 	if rt, ok := perr.(*perrors.RuntimeError); ok && rt.Thrown != nil {
 		if v, ok := rt.Thrown.(vm.Value); ok {
 			return v
