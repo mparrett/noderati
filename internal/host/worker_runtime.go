@@ -462,7 +462,7 @@ func installWorkerSelf(ws *workerState, ts *threadState) {
 		})
 		return vm.Undefined, nil
 	}))
-	vmInst.GlobalObject.SetOwn("__noderatiWorkerSelf", vm.NewValueFromPlainObject(self))
+	vmInst.GlobalObject.SetOwnNonEnumerable("__noderatiWorkerSelf", vm.NewValueFromPlainObject(self))
 }
 
 // initChildModule runs the shim's initChild and makes the child's
