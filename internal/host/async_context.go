@@ -55,6 +55,10 @@ type asyncContextRuntime struct {
 	// set for an ES module entry, whose evaluation Node runs as a promise
 	// job, so its microtasks settle before its nextTicks run.
 	microtasksFirst atomic.Bool
+	// sweepForced makes the next loop turn clear native exports leaked
+	// into globals by the entry module's own imports (see
+	// native_export_globals.go).
+	sweepForced atomic.Bool
 }
 
 func (r *asyncContextRuntime) WaitForIdleProgress() {
@@ -156,6 +160,9 @@ func (r *asyncContextRuntime) RunUntilIdle() bool {
 // RunNextTicks runs the nextTick queue, after the microtask queue when
 // microtasksFirst is set.
 func (r *asyncContextRuntime) RunNextTicks() bool {
+	if r.sweepForced.Swap(false) {
+		sweepNativeExportGlobals(r.vmInst, true)
+	}
 	if r.microtasksFirst.Swap(false) && r.RunUntilIdle() {
 		return true
 	}
@@ -167,7 +174,20 @@ func (r *asyncContextRuntime) RunNextTicks() bool {
 func PrepareESMEntry(p *driver.Paserati) {
 	if r, ok := p.GetVM().GetAsyncRuntime().(*asyncContextRuntime); ok {
 		r.microtasksFirst.Store(true)
+		r.sweepForced.Store(true)
 	}
+}
+
+// A loop turn that runs timers or immediates may follow an import() that
+// loaded modules; clear any native exports that leaked into globals.
+func (r *asyncContextRuntime) RunMacrotasks() bool {
+	sweepNativeExportGlobals(r.vmInst, false)
+	return r.AsyncRuntime.RunMacrotasks()
+}
+
+func (r *asyncContextRuntime) RunDueTimers() bool {
+	sweepNativeExportGlobals(r.vmInst, false)
+	return r.AsyncRuntime.RunDueTimers()
 }
 
 func (r *asyncContextRuntime) ScheduleNextTick(cb func()) {

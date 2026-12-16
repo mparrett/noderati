@@ -619,6 +619,7 @@ func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 			def = ns
 		}
 		l.cache[cacheKey] = def
+		sweepNativeExportGlobals(l.p.GetVM(), true)
 		return def, nil
 	}
 	vals := rec.GetExportValues()
@@ -636,6 +637,7 @@ func (l *cjsLoader) requireNative(spec string) (vm.Value, error) {
 		ns = vm.NewValueFromPlainObject(obj)
 	}
 	l.cache[cacheKey] = ns
+	sweepNativeExportGlobals(l.p.GetVM(), true)
 	return ns, nil
 }
 
@@ -659,6 +661,7 @@ func (l *cjsLoader) importNamespace(specifier string) (vm.Value, error) {
 		return promise, nil
 	}
 	po := promise.AsPromise()
+	sweepNativeExportGlobals(vmInst, false)
 	switch po.GetState() {
 	case vm.PromiseFulfilled:
 		return po.Result, nil

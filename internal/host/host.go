@@ -56,6 +56,8 @@ func New(argv []string) *driver.Paserati {
 	p.AddResolver(NewOSPathResolver())
 	p.AddResolver(NewNodeMissingResolver())
 	installWHATWGURL(p)
+	installNativeExportSweep(p)
+	hideHostGlobals(p.GetVM())
 	return p
 }
 
