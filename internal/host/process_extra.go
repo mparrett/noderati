@@ -24,6 +24,7 @@ import (
 // installProcessExtras adds.
 type processState struct {
 	captureCallback vm.Value   // setUncaughtExceptionCaptureCallback
+	inUncaught      bool       // an uncaughtException handler is running
 	captureExtra    []vm.Value // addUncaughtExceptionCaptureCallback
 	exitEmitted     bool
 	sourceMaps      [3]bool // enabled, nodeModules, generatedCode
@@ -1012,6 +1013,21 @@ func ExitAfterUncaught(p *driver.Paserati) int {
 // then print it and exit 1).
 func HandleUncaughtException(vmInst *vm.VM, exception vm.Value) bool {
 	state := processStateFor(vmInst)
+	// As Node: an exception thrown by the handler itself is fatal, exit
+	// code 7, rather than going back to the handler.
+	if state.inUncaught {
+		shown := exception.Inspect()
+		if exception.IsObject() {
+			if st, err := vmInst.GetProperty(exception, "stack"); err == nil && st.IsString() {
+				shown = st.ToString()
+			}
+		}
+		fmt.Fprintln(os.Stderr, shown)
+		osExit(7)
+		return true
+	}
+	state.inUncaught = true
+	defer func() { state.inUncaught = false }()
 	if state.captureCallback.IsCallable() || len(state.captureExtra) > 0 {
 		handled := false
 		for _, cb := range append([]vm.Value{state.captureCallback}, state.captureExtra...) {

@@ -64,3 +64,30 @@ console.log('main done');
 		}
 	}
 }
+
+// An exception thrown by an 'uncaughtException' handler is fatal with
+// status 7, as in Node; it must not go back to the handler (a handler that
+// overflows the stack used to loop forever). A handler that throws on a
+// later tick is still called again. Statuses and stdout from Node v26.
+func TestUncaughtExceptionHandlerThatThrows(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		src  string
+		out  string
+		code int
+	}{
+		{`process.on("uncaughtException", () => { throw new Error("inner"); }); throw new Error("X");`, "", 7},
+		{`function f() { f(); } process.on("uncaughtException", f); throw new Error("X");`, "", 7},
+		{`let n = 0; process.on("uncaughtException", (e) => { console.log("caught", e.message); if (++n < 3) setTimeout(() => { throw new Error("again" + n); }, 1); }); throw new Error("X");`, "caught X\ncaught again1\ncaught again2\n", 0},
+	}
+	for i, c := range cases {
+		script := filepath.Join(dir, "u"+string(rune('0'+i))+".js")
+		if err := os.WriteFile(script, []byte(c.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, code := runCLI(t, script)
+		if out != c.out || code != c.code {
+			t.Errorf("case %d: got %q (status %d), want %q (status %d)", i, out, code, c.out, c.code)
+		}
+	}
+}
