@@ -164,7 +164,7 @@ func runFile(execPath, filename string, extra []string) int {
 	var errs []errors.PaseratiError
 	if ext == ".ts" || ext == ".mts" || host.IsESMEntry(abs, source) {
 		host.PrepareESMEntry(p)
-		val, errs = p.RunCode(source, driver.RunOptions{ModuleName: abs})
+		val, errs = host.RunESMEntry(p, source, abs)
 	} else {
 		val, errs = host.RunCJS(p, source, abs)
 	}

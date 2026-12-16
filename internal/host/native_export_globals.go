@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/nooga/paserati/pkg/driver"
+	perrors "github.com/nooga/paserati/pkg/errors"
 	"github.com/nooga/paserati/pkg/vm"
 )
 
@@ -26,14 +27,26 @@ type nativeExportSweeper struct {
 	p    *driver.Paserati
 	mu   sync.Mutex
 	seen int // module count at the last sweep
+	// engine holds the global names the engine itself defined, before any
+	// native module loaded: those are never touched.
+	engine map[string]bool
 }
 
 var nativeExportSweepers sync.Map // *vm.VM -> *nativeExportSweeper
 
+// startNativeExportSweep records the engine's own globals. It must run
+// right after the driver is created, before any module is declared.
+func startNativeExportSweep(p *driver.Paserati) {
+	engine := make(map[string]bool)
+	for name := range p.GetVM().GetHeap().GetNameToIndex() {
+		engine[name] = true
+	}
+	nativeExportSweepers.Store(p.GetVM(), &nativeExportSweeper{p: p, seen: -1, engine: engine})
+}
+
+// installNativeExportSweep runs the first sweep, at the end of host setup.
 func installNativeExportSweep(p *driver.Paserati) {
-	s := &nativeExportSweeper{p: p, seen: -1}
-	nativeExportSweepers.Store(p.GetVM(), s)
-	s.sweep(true)
+	sweepNativeExportGlobals(p.GetVM(), true)
 }
 
 // sweepNativeExportGlobals clears leaked native exports once more modules
@@ -73,7 +86,7 @@ func (s *nativeExportSweeper) sweep(force bool) {
 		}
 		for name, val := range rec.RealmExportValues(vmInst) {
 			idx, ok := names[name]
-			if !ok || strings.Contains(name, "\x00") || !heap.IsInitialized(idx) {
+			if !ok || s.engine[name] || strings.Contains(name, "\x00") || !heap.IsInitialized(idx) {
 				continue
 			}
 			if global != nil {
@@ -81,21 +94,40 @@ func (s *nativeExportSweeper) sweep(force bool) {
 					continue
 				}
 			}
-			if cur, ok := heap.Get(idx); ok && cur.Is(val) {
+			if cur, ok := heap.Get(idx); ok && (cur.Is(val) || isNative(cur)) {
 				heap.Delete(idx)
 			}
 		}
 	}
 }
 
+// isNative reports a Go-implemented function. A native module builds a
+// separate set of exports for each realm that loads it, and paserati may
+// leave another realm's copy in the global heap (named after the export,
+// or paserati's generic "native_function"), so identity with this realm's
+// export is not enough. Only export names of loaded native modules are
+// checked, never the engine's own globals or real properties of
+// globalThis, and a program cannot make a native function of its own, so
+// one in such a slot is a leak.
+func isNative(v vm.Value) bool {
+	switch v.Type() {
+	case vm.TypeNativeFunction, vm.TypeNativeFunctionWithProps, vm.TypeAsyncNativeFunction:
+		return true
+	}
+	return false
+}
+
 // nodeEnumerableGlobals are the globals `for (k in globalThis)` lists in
 // Node v26 (no flags): everything else Node installs is non-enumerable.
+// sessionStorage is left out: Node exposes it only in a build with SQLite
+// (process.versions.sqlite), which noderati is not, and Node's own
+// test/common counts it as a known global only then.
 var nodeEnumerableGlobals = map[string]bool{
 	"global": true, "clearImmediate": true, "setImmediate": true,
 	"clearInterval": true, "clearTimeout": true, "setInterval": true,
 	"setTimeout": true, "queueMicrotask": true, "structuredClone": true,
 	"atob": true, "btoa": true, "performance": true, "fetch": true,
-	"crypto": true, "navigator": true, "sessionStorage": true,
+	"crypto": true, "navigator": true,
 }
 
 // hideHostGlobals gives the globals noderati installed with SetOwn Node's
@@ -138,4 +170,16 @@ func clearLeakedExport(vmInst *vm.VM, name string, old vm.Value) {
 	if cur, ok := heap.Get(idx); ok && cur.Is(old) {
 		heap.Delete(idx)
 	}
+}
+
+// RunESMEntry runs an ES module as the program's entry point. The module is
+// loaded through the module loader, from a one-line bootstrap that imports
+// it, rather than compiled as the session's own code: paserati keeps a
+// session module's top-level declarations under their bare names in the
+// global heap, so an entry's `const src` showed up in `for (k in
+// globalThis)` (Node's leaked-globals check), while a loaded module's
+// declarations are keyed by its path.
+func RunESMEntry(p *driver.Paserati, source, abs string) (vm.Value, []perrors.PaseratiError) {
+	val, compileErrs, runErrs := p.RunModuleWithValue(abs)
+	return val, append(compileErrs, runErrs...)
 }

@@ -17,10 +17,12 @@ var nodeEnumerableGlobalsV26 = []string{
 	"navigator", "sessionStorage",
 }
 
-// paseratiHiddenGlobals are Node-enumerable globals that paserati defines
-// as engine builtins, which it exposes as non-enumerable.
+// paseratiHiddenGlobals are Node-enumerable globals that noderati keeps
+// non-enumerable: paserati's engine builtins, and sessionStorage, which
+// Node has only in a build with SQLite (noderati has no node:sqlite).
 var paseratiHiddenGlobals = map[string]bool{
-	"global": true, "clearTimeout": true, "setTimeout": true,
+	"sessionStorage": true,
+	"global":         true, "clearTimeout": true, "setTimeout": true,
 	"queueMicrotask": true, "structuredClone": true, "atob": true,
 	"btoa": true, "performance": true, "fetch": true,
 }

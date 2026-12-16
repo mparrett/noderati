@@ -16,6 +16,7 @@ func New(argv []string) *driver.Paserati {
 		driver.NewHostTimerInitializer(),
 	)
 	p := driver.NewPaseratiWithInitializers(inits)
+	startNativeExportSweep(p)
 	installModules(p)
 	registerIPCDriver(p)
 	if err := p.PreloadAllNativeModules(); err != nil {

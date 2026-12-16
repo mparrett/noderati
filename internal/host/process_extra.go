@@ -901,7 +901,7 @@ func emitProcessExit(vmInst *vm.VM, code int) {
 	if code != 0 {
 		processStateFor(vmInst).exitCode = vm.NumberValue(float64(code))
 	}
-	sweepNativeExportGlobals(vmInst, false)
+	sweepNativeExportGlobals(vmInst, true)
 	if listenerCount(proc, "exit") > 0 {
 		emitOnObject(vmInst, proc, "exit", vm.NumberValue(float64(code)))
 	}
