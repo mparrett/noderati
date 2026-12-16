@@ -744,7 +744,54 @@ func existingJSFileNoDir(target string) (string, error) {
 func patchCJSSource(source, filename string) string {
 	source = patchCJSClassSelfInstanceOf(source, filename)
 	source = patchCJSClassStaticAccess(source, filename)
+	source = patchCJSJSDocImports(source)
 	return source
+}
+
+// patchCJSJSDocImports respells `@import` inside /** */ comments as
+// `@Import` (same length, so positions are unchanged). paserati turns a
+// JSDoc @import tag into a type-only import declaration, which its Script
+// goal check then rejects as "Cannot use import statement outside a
+// module" (nooga/paserati#736); eslint's CommonJS sources use the tag
+// throughout.
+func patchCJSJSDocImports(source string) string {
+	if !strings.Contains(source, "@import") {
+		return source
+	}
+	b := []byte(source)
+	n := len(b)
+	for i := 0; i < n; i++ {
+		switch c := b[i]; {
+		case c == '"' || c == '\'' || c == '`':
+			// Skip a string or (flat) template literal.
+			for i++; i < n && b[i] != c; i++ {
+				if b[i] == '\\' {
+					i++
+				} else if b[i] == '\n' && c != '`' {
+					break
+				}
+			}
+		case c == '/' && i+1 < n && b[i+1] == '/':
+			for i < n && b[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < n && b[i+1] == '*':
+			end := strings.Index(source[i+2:], "*/")
+			if end < 0 {
+				return string(b)
+			}
+			end += i + 2
+			if b[i+2] == '*' {
+				for j := i; j+7 <= end; j++ {
+					if source[j:j+7] == "@import" {
+						b[j+1] = 'I'
+					}
+				}
+			}
+			i = end + 1
+		}
+	}
+	return string(b)
 }
 
 // patchCJSClassSelfInstanceOf rewrites `instanceof ClassName` self-checks to use
