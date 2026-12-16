@@ -63,10 +63,17 @@ func (r *asyncContextRuntime) WaitForIdleProgress() {
 	r.AsyncRuntime.WaitForIdleProgress()
 }
 
+// WaitForExternalOp parks until work arrives. paserati's own version
+// waits on its condition variable without first checking, under the
+// lock, whether a host goroutine already queued work, so a nextTick
+// scheduled between the loop's last check and the wait is lost and the
+// loop sleeps until some unrelated operation ends (nooga/paserati#746).
+// WaitForIdleProgress makes that check, and also counts pending
+// external operations as work worth waiting for.
 func (r *asyncContextRuntime) WaitForExternalOp() {
 	r.parked.Store(true)
 	defer r.parked.Store(false)
-	r.AsyncRuntime.WaitForExternalOp()
+	r.AsyncRuntime.WaitForIdleProgress()
 }
 
 func (r *asyncContextRuntime) wrap(kind string, cb func()) func() {
@@ -130,6 +137,7 @@ func (r *asyncContextRuntime) resourceOf(f *asyncFrame) vm.Value {
 func (r *asyncContextRuntime) ScheduleMicrotask(cb func()) {
 	r.AsyncRuntime.ScheduleMicrotask(r.wrap("PROMISE", cb))
 }
+
 // RunUntilIdle drains the microtask queue to empty, including microtasks
 // queued while it runs. paserati's runtime runs one snapshot per call and
 // its loop runs process.nextTick callbacks between calls, so a tick queued
