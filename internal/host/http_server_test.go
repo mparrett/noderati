@@ -219,3 +219,27 @@ func TestHTTPServerFlushHeadersAfterEnd(t *testing.T) {
 		t.Errorf("got %q, want %q", val.ToString(), "ok")
 	}
 }
+
+// http.Server.listen(port, "localhost") binds the first address dns.lookup
+// gives (::1 on macOS, as in Node), not a hard-coded 127.0.0.1; vite's dev
+// server reports this address.
+func TestHTTPServerListenHostnameUsesLookup(t *testing.T) {
+	p := New([]string{"noderati"})
+	p.SetSkipTypeCheck(true)
+	val, errs := p.RunCode(`
+		import http from "node:http";
+		import dns from "node:dns/promises";
+		const first = await dns.lookup("localhost");
+		const addr = await new Promise((resolve) => {
+			const server = http.createServer();
+			server.listen(0, "localhost", () => { const a = server.address(); server.close(() => resolve(a)); });
+		});
+		JSON.stringify([addr.address === first.address, addr.family === "IPv" + first.family])
+	`, driver.RunOptions{})
+	if len(errs) > 0 {
+		t.Fatalf("RunCode: %v", errs[0])
+	}
+	if got := val.ToString(); got != "[true,true]" {
+		t.Errorf("got %s", got)
+	}
+}
