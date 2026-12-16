@@ -161,6 +161,9 @@ func installProcessExtras(p *driver.Paserati) {
 		if c := argAt(args, 0); c.IsNumber() {
 			code = int(c.ToFloat())
 		}
+		if workerProcessExit(vmInst, code) {
+			return vm.Undefined, nil
+		}
 		osExit(code)
 		return vm.Undefined, nil
 	})
@@ -485,6 +488,10 @@ func installProcessExtras(p *driver.Paserati) {
 		}
 		code := ProcessExitCodeVM(vmInst)
 		emitProcessExit(vmInst, code)
+		// Inside a worker only that thread stops.
+		if workerProcessExit(vmInst, ProcessExitCodeVM(vmInst)) {
+			return vm.Undefined, nil
+		}
 		osExit(ProcessExitCodeVM(vmInst))
 		return vm.Undefined, nil
 	})
@@ -936,6 +943,11 @@ func Finish(p *driver.Paserati) int {
 		}
 		emitOnObject(vmInst, proc, "beforeExit", vm.NumberValue(float64(ProcessExitCodeVM(vmInst))))
 		runFinalizers(vmInst, true)
+		// Like Node's callback scope around the emit: ticks and microtasks
+		// the listeners queued (console.log's stream write queues one)
+		// run now and don't count as keeping the loop alive.
+		for i := 0; i < 1000 && (rt.RunNextTicks() || rt.RunUntilIdle()); i++ {
+		}
 		if !rt.HasPendingWork() && !rt.HasPendingTimers() && !rt.HasPendingExternalOps() {
 			vmInst.DrainUntilIdle()
 			break
