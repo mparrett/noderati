@@ -6,6 +6,32 @@ const kCapture = Symbol("kCapture");
 const kRejection = Symbol.for("nodejs.rejection");
 const errorMonitor = Symbol("events.errorMonitor");
 
+function _addListener(target, event, listener, prepend) {
+  if (!target._events) target._events = Object.create(null);
+  if (target._events.newListener) target.emit("newListener", event, listener.listener ? listener.listener : listener);
+  if (!target._events[event]) {
+    target._events[event] = [];
+    target._eventsCount = Reflect.ownKeys(target._events).length;
+  }
+  if (prepend) target._events[event].unshift(listener);
+  else target._events[event].push(listener);
+  return target;
+}
+// The wrapper keeps the original as .listener so removeListener(event,
+// original) and listeners() can still find it, and unregisters itself
+// before running, exactly like real Node's own _onceWrap.
+function _onceWrap(target, event, listener) {
+  let fired = false;
+  function wrapper(...args) {
+    if (fired) return;
+    fired = true;
+    target.removeListener(event, wrapper);
+    return listener.apply(target, args);
+  }
+  wrapper.listener = listener;
+  return wrapper;
+}
+
 class EventEmitter {
   constructor(opts) {
     EventEmitter.init.call(this, opts);
@@ -24,42 +50,19 @@ class EventEmitter {
     // ...)' inside express's defaultConfiguration() threw immediately
     // trying to read a property off 'this._events' while it was still
     // undefined.
-    return this._addListener(event, listener, false);
+    return _addListener(this, event, listener, false);
   }
   prependListener(event, listener) {
-    return this._addListener(event, listener, true);
-  }
-  _addListener(event, listener, prepend) {
-    if (!this._events) this._events = Object.create(null);
-    if (this._events.newListener) this.emit("newListener", event, listener.listener ? listener.listener : listener);
-    if (!this._events[event]) this._events[event] = [];
-    if (prepend) this._events[event].unshift(listener);
-    else this._events[event].push(listener);
-    return this;
-  }
-  // The wrapper keeps the original as .listener so removeListener(event,
-  // original) and listeners() can still find it, and unregisters itself
-  // before running, exactly like real Node's own _onceWrap.
-  _onceWrap(event, listener) {
-    let fired = false;
-    const target = this;
-    function wrapper(...args) {
-      if (fired) return;
-      fired = true;
-      target.removeListener(event, wrapper);
-      return listener.apply(target, args);
-    }
-    wrapper.listener = listener;
-    return wrapper;
+    return _addListener(this, event, listener, true);
   }
   // Routed through this.on/this.prependListener (not _addListener) as in
   // real Node, so subclass overrides such as Readable's 'data' handling
   // see once-listeners too.
   once(event, listener) {
-    return this.on(event, this._onceWrap(event, listener));
+    return this.on(event, _onceWrap(this, event, listener));
   }
   prependOnceListener(event, listener) {
-    return this.prependListener(event, this._onceWrap(event, listener));
+    return this.prependListener(event, _onceWrap(this, event, listener));
   }
   removeListener(event, listener) {
     if (!this._events) return this;
@@ -69,7 +72,10 @@ class EventEmitter {
       if (list[i] === listener || list[i].listener === listener) {
         const removed = list[i];
         list.splice(i, 1);
-        if (list.length === 0) delete this._events[event];
+        if (list.length === 0) {
+          delete this._events[event];
+          this._eventsCount = Reflect.ownKeys(this._events).length;
+        }
         if (this._events.removeListener) this.emit("removeListener", event, removed.listener || removed);
         break;
       }
@@ -81,6 +87,7 @@ class EventEmitter {
     if (!this._events.removeListener) {
       if (event === undefined) this._events = Object.create(null);
       else delete this._events[event];
+      this._eventsCount = Reflect.ownKeys(this._events).length;
       return this;
     }
     if (event === undefined) {
@@ -89,6 +96,7 @@ class EventEmitter {
       }
       this.removeAllListeners("removeListener");
       this._events = Object.create(null);
+      this._eventsCount = 0;
       return this;
     }
     const list = this._events[event];
@@ -204,6 +212,23 @@ class EventEmitter {
 EventEmitter.prototype.addListener = EventEmitter.prototype.on;
 EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
 EventEmitter.EventEmitter = EventEmitter;
+// Node assigns these to the prototype, so they are enumerable own
+// properties in this order (for-in over an emitter lists them, and
+// mixins that copy enumerable keys rely on it).
+{
+  const proto = EventEmitter.prototype;
+  const methods = {};
+  for (const k of ["setMaxListeners", "getMaxListeners", "emit", "addListener", "on", "prependListener", "once",
+    "prependOnceListener", "removeListener", "off", "removeAllListeners", "listeners", "rawListeners", "listenerCount",
+    "eventNames"]) {
+    methods[k] = proto[k];
+    delete proto[k];
+  }
+  proto._events = undefined;
+  proto._eventsCount = 0;
+  proto._maxListeners = undefined;
+  Object.assign(proto, methods);
+}
 
 // getMaxListeners/setMaxListeners/defaultMaxListeners were missing
 // entirely - found while probing real undici (round 74,
@@ -279,7 +304,9 @@ EventEmitter.addAbortListener = addAbortListener;
 EventEmitter.init = function init(opts) {
   if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
     this._events = Object.create(null);
+    this._eventsCount = 0;
   }
+  this._maxListeners = this._maxListeners || undefined;
   if (opts && opts.captureRejections !== undefined) {
     if (typeof opts.captureRejections !== "boolean") {
       throw invalidArgType("options.captureRejections", "boolean", opts.captureRejections);
@@ -515,8 +542,10 @@ const usingDomains = false;
 const init = EventEmitter.init;
 const kMaxEventTargetListeners = Symbol("events.maxEventTargetListeners");
 const kMaxEventTargetListenersWarned = Symbol("events.maxEventTargetListenersWarned");
-EventEmitter.kMaxEventTargetListeners = kMaxEventTargetListeners;
-EventEmitter.kMaxEventTargetListenersWarned = kMaxEventTargetListenersWarned;
+Object.defineProperties(EventEmitter, {
+  kMaxEventTargetListeners: { value: kMaxEventTargetListeners, enumerable: false, configurable: false, writable: false },
+  kMaxEventTargetListenersWarned: { value: kMaxEventTargetListenersWarned, enumerable: false, configurable: false, writable: false },
+});
 export { kMaxEventTargetListeners, kMaxEventTargetListenersWarned, EventEmitter, EventEmitterAsyncResource, getMaxListeners, setMaxListeners, defaultMaxListeners, addAbortListener,
   once, on, errorMonitor, captureRejectionSymbol, getEventListeners, listenerCount, usingDomains, init };
 export default EventEmitter;
